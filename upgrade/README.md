@@ -5,21 +5,20 @@ vulnerabilities and reused for CVE-2026-84411. Run them from a machine on the me
 `.env` present (see the [top-level README](../README.md)), including `FLEET_MGMT_NN`: the NN where that machine
 joins the mesh.
 
-## Named NNs: edit `planner.json`
+## Overrides: edit `planner.json`
 
-Canaries, devices that are always attended, and NNs left out are chosen by people, so they're in
-[`planner.json`](planner.json), each with a reason. Check it before each round: a canary only helps if someone
-can still get to it.
+The planner models outages from the survey and OSPF, but two things only a person knows are in
+[`planner.json`](planner.json), each with a reason. Check it before each round.
 
-- `canaries`: upgraded first, on their own night. Pick leaf devices someone can reach if one doesn't come back.
-  The planner warns about any that can't be a canary (v7, already fixed, not a leaf, too many installs).
 - `attended`: always one at a time, with a `[y/N]` first, whatever the outage model says (e.g. hubs with
   backup paths, which the model rates as low-risk).
 - `exclude`: left out of the plan.
-- `canariesPerBoard`: automatic canaries per board on top of the named ones (`0` uses only the named ones).
-- `--canary-nn`, `--attended-nn` and `--exclude-nn` add NNs for one plan. `--planner-config FILE` or
+- `--attended-nn` and `--exclude-nn` add NNs for one plan. `--planner-config FILE` or
   `FLEET_UPGRADE_PLANNER` uses another file; `--no-planner-config` uses none.
-- The plan's `.md` lists every named NN, its reason, and what phase its devices ended up in.
+- Canaries are not listed here. The planner picks them from the survey: leaf devices, one
+  board/architecture class at a time, least installs first, up to `--canaries` (default 12).
+  `--canary-nn` adds one device for a single plan, e.g. one someone can physically reach tonight.
+- The plan's `.md` lists every canary with the reason it was picked, and every named attended/excluded NN.
 
 ## Where you run it from: `FLEET_MGMT_NN`
 
@@ -81,14 +80,14 @@ in RAM and lost on reboot.
 pnpm audit:fleet
 ```
 
-Check [`planner.json`](planner.json) (are the canaries still reachable?), then plan the waves:
+Check [`planner.json`](planner.json) (are the attended/excluded NNs still right?), then plan the waves:
 
 ```bash
 pnpm plan:fleet-upgrade
 ```
 
-Read `data/<newest survey>/upgrade-plan-*.md`, especially its warnings. The only expected warning is
-that NN2827's main router stays in the automatic waves. Then set the plan path the rest of the runbook uses:
+Read `data/<newest survey>/upgrade-plan-*.md`, especially its canaries and warnings. The only expected
+warning is that NN2827's main router stays in the automatic waves. Then set the plan path the rest of the runbook uses:
 
 ```bash
 PLAN="data/<stamp>/upgrade-plan-<stamp>.json"   # the path the planner printed
@@ -165,9 +164,9 @@ already upgraded are skipped, so it carries on from where it stopped.
 
 | What | Command |
 |---|---|
-| The plan, with `planner.json`'s named NNs | `pnpm plan:fleet-upgrade` |
-| Also 2 automatic leaf canaries per board | `pnpm plan:fleet-upgrade --canaries-per-board 2` |
-| One more canary, just for this plan | `pnpm plan:fleet-upgrade --canary-nn 227` |
+| The plan, with `planner.json`'s attended/excluded NNs | `pnpm plan:fleet-upgrade` |
+| More automatic canaries (default 12) | `pnpm plan:fleet-upgrade --canaries 20` |
+| One more canary, e.g. one someone can reach | `pnpm plan:fleet-upgrade --canary-nn 227` |
 | Bigger waves, fewer of them | `pnpm plan:fleet-upgrade --max-wave-size 75 --waves-per-night 12` |
 | Without MeshDB (every node counts as 1 install) | `pnpm plan:fleet-upgrade --no-meshdb` |
 | All options | `pnpm plan:fleet-upgrade --help` |
@@ -183,13 +182,15 @@ already upgraded are skipped, so it carries on from where it stopped.
   before its router.
 - **Waves:** devices share a wave only if their outages don't overlap and they aren't each other's backup.
   Waves are capped by device count and by installs at risk.
-- **Phases:** canary (`planner.json`'s canaries, plus `--canaries-per-board` automatic ones), automatic,
-  attended (outages above `--attended-above` installs, on the runner's path, or named; one per wave), and manual.
+- **Phases:** canary (automatic leaf sample, plus `--canary-nn`), automatic, attended (outages above
+  `--attended-above` installs, on the runner's path, or named; one per wave), and manual.
+- **Canaries** are chosen automatically: leaf devices that need the upgrade, nothing waits on them and they
+  wait on nothing. The planner takes one per board/architecture class before a second from any class, least
+  installs first, up to `--canaries` (default 12; `0` disables them). `--canary-nn` adds a device for one plan.
+  The plan's `Canaries` section says why each was picked. This is a coverage sample, not a list of devices
+  someone can drive to.
 - **Named attended** (`planner.json`'s `attended`): those NNs' devices are always attended, one per wave,
   whatever their outage.
-- **Named canaries** must be leaf devices: nothing waits on them, and they wait on nothing. The planner warns
-  about any named NN that doesn't end up with a canary, for example because it's v7, already fixed, or has
-  more than `--attended-above` installs.
 
 ## Stager
 

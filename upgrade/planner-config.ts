@@ -1,11 +1,10 @@
 /**
- * The planner's two pieces of local knowledge that aren't in any data source:
+ * The planner's local knowledge that isn't in any data source:
  *
- * - planner.json (shared, in git): NNs chosen by people, each with a reason.
- *   Canaries (leaf devices a volunteer can reach), devices that are always
- *   attended (hubs the outage model underrates), and NNs left out. Editing the
- *   file is how the list changes; --canary-nn / --attended-nn / --exclude-nn
- *   add to it for one plan.
+ * - planner.json (shared, in git): NNs chosen by people, each with a reason:
+ *   devices that are always attended (hubs the outage model underrates) and NNs
+ *   left out. Canaries are not here: the planner picks them from the inventory,
+ *   one per board/architecture class, and --canary-nn adds one for a single plan.
  * - FLEET_MGMT_NN (per person, in .env): where the machine running the upgrade
  *   joins the mesh. The planner makes devices on its path attended, so a plan
  *   is only right for the NN it was made for. The runner checks that it's
@@ -22,18 +21,15 @@ export const DEFAULT_PLANNER_FILE = path.join(
   "planner.json",
 );
 
-export type NnListName = "canaries" | "attended" | "exclude";
-const LISTS: NnListName[] = ["canaries", "attended", "exclude"];
+export type NnListName = "attended" | "exclude";
+const LISTS: NnListName[] = ["attended", "exclude"];
 
 export interface PlannerConfig {
   /** Where it was read from; "none" when --no-planner-config. */
   file: string;
   /** NN → why, per list. An NN is in at most one list. */
-  canaries: Map<number, string>;
   attended: Map<number, string>;
   exclude: Map<number, string>;
-  /** Automatic canaries per board on top of the named ones; unset: the planner's default. */
-  canariesPerBoard?: number;
 }
 
 export function plannerConfigFile(
@@ -44,7 +40,7 @@ export function plannerConfigFile(
 }
 
 export function emptyPlannerConfig(file = "none"): PlannerConfig {
-  return { file, canaries: new Map(), attended: new Map(), exclude: new Map() };
+  return { file, attended: new Map(), exclude: new Map() };
 }
 
 export function loadPlannerConfig(file: string = plannerConfigFile()): PlannerConfig {
@@ -65,8 +61,12 @@ export function validatePlannerConfig(raw: unknown, file: string): PlannerConfig
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) fail("expected a JSON object");
   const obj = raw as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
-    if (key !== "_help" && key !== "canariesPerBoard" && !LISTS.includes(key as NnListName))
-      fail(`unknown key "${key}" (expected ${LISTS.join(", ")}, canariesPerBoard)`);
+    if (key === "canaries" || key === "canariesPerBoard")
+      fail(
+        `"${key}" is no longer read: canaries are chosen automatically from the inventory (use --canaries N, or --canary-nn N to add one for a single plan)`,
+      );
+    if (key !== "_help" && !LISTS.includes(key as NnListName))
+      fail(`unknown key "${key}" (expected ${LISTS.join(", ")})`);
   }
 
   const config = emptyPlannerConfig(file);
@@ -87,12 +87,6 @@ export function validatePlannerConfig(raw: unknown, file: string): PlannerConfig
     }
   }
 
-  if (obj.canariesPerBoard !== undefined) {
-    const n = obj.canariesPerBoard;
-    if (typeof n !== "number" || !Number.isInteger(n) || n < 0)
-      fail('"canariesPerBoard" must be a whole number, 0 or more');
-    config.canariesPerBoard = n as number;
-  }
   return config;
 }
 
@@ -106,13 +100,11 @@ export function withCommandLineNns(
   extra: Record<NnListName, number[]>,
 ): PlannerConfig {
   const flag: Record<NnListName, string> = {
-    canaries: "--canary-nn",
     attended: "--attended-nn",
     exclude: "--exclude-nn",
   };
   const merged: PlannerConfig = {
     ...config,
-    canaries: new Map(config.canaries),
     attended: new Map(config.attended),
     exclude: new Map(config.exclude),
   };
@@ -128,6 +120,25 @@ export function withCommandLineNns(
     }
   }
   return merged;
+}
+
+/**
+ * --canary-nn NNs for this plan only. They are additions to the automatic
+ * canaries, not a stored list: only the device a person can actually reach
+ * that night needs naming. An NN in attended/exclude is an error.
+ */
+export function withCanaryNns(config: PlannerConfig, nns: number[]): Map<number, string> {
+  const canaries = new Map<number, string>();
+  for (const nn of nns) {
+    for (const list of LISTS) {
+      if (config[list].has(nn))
+        throw new Error(
+          `--canary-nn ${nn}: NN ${nn} is in "${list}" (${config[list].get(nn)}) in ${config.file}`,
+        );
+    }
+    if (!canaries.has(nn)) canaries.set(nn, "--canary-nn on the command line");
+  }
+  return canaries;
 }
 
 // ── Where the runner is ──────────────────────────────────────────────────

@@ -56,6 +56,7 @@ import {
   loadPlannerConfig,
   plannerConfigFile,
   resolveMgmtNns,
+  withCanaryNns,
   withCommandLineNns,
 } from "./planner-config.ts";
 import {
@@ -95,15 +96,15 @@ export interface PlanOptions {
   wavesPerNight: number;
   /** Attended waves per night. */
   attendedPerNight: number;
-  /** Canaries picked per board (on top of --canary-nn). */
-  canariesPerBoard: number;
-  /** NNs whose devices are canaries if they're leaves (e.g. ones a volunteer can reach). */
+  /** Automatic canaries to pick, one board/architecture class at a time. */
+  canaries: number;
+  /** Extra canaries (--canary-nn) on top of the automatic ones, if they're leaves. */
   canaryNns: number[];
   /** NNs whose devices are always attended (e.g. hubs), whatever their outage. */
   attendedNns: number[];
   /** NNs left out of the plan altogether. */
   excludeNns: number[];
-  /** Why each named NN (canary, attended, exclude) is there, keyed by NN: planner.json's reasons. */
+  /** Why each named NN (attended, exclude, --canary-nn) is there, keyed by NN. */
   nnNotes?: Record<string, string>;
   /** The planner.json the named NNs came from ("none" without one). */
   plannerConfig?: string;
@@ -122,7 +123,7 @@ export const DEFAULT_OPTIONS: Omit<PlanOptions, "versions"> = {
   attendedAbove: 15,
   wavesPerNight: 15,
   attendedPerNight: 6,
-  canariesPerBoard: 2,
+  canaries: 12,
   canaryNns: [],
   attendedNns: [],
   excludeNns: [],
@@ -464,10 +465,12 @@ export function planUpgrade(
     w.device.after = [...w.before].map((e) => e.device.host).sort();
   }
 
-  // ── Canaries: leaves with only their own installs at risk ─────────────
+  // ── Canaries: leaves, sampled across board/architecture classes ────────
 
   const isLeaf = (w: Work) =>
     w.device.phase === "automatic" && w.before.size === 0 && w.dependents.size === 0;
+
+  // --canary-nn: the device a person can reach tonight, if it's a leaf.
   const canaryNns = new Set(options.canaryNns);
   for (const w of work) {
     if (w.device.nn !== null && canaryNns.has(w.device.nn) && w.device.phase === "automatic") {
@@ -489,28 +492,71 @@ export function planUpgrade(
       : "no devices there in the inventory";
     warnings.push(`named canary NN ${nn}: no canary there: ${why}`);
   }
-  const byBoard = new Map<string, Work[]>();
+
+  // The rest are automatic: one per board/architecture class before a second
+  // from any class, then another round, until --canaries. That gives every
+  // model a first night, not just whichever model a volunteer can drive to.
+  const canaryClass = (w: Work) =>
+    `${w.device.boardName || "unknown board"} (${w.device.architecture || "unknown arch"})`;
+  const byClass = new Map<string, Work[]>();
   for (const w of work) {
     if (!isLeaf(w)) continue;
-    const list = byBoard.get(w.device.boardName) ?? [];
+    const key = canaryClass(w);
+    const list = byClass.get(key) ?? [];
     list.push(w);
-    byBoard.set(w.device.boardName, list);
+    byClass.set(key, list);
   }
-  for (const [board, list] of byBoard) {
-    const already = work.filter(
-      (w) => w.device.phase === "canary" && w.device.boardName === board,
-    ).length;
+  for (const list of byClass.values()) {
     // Some installs (so members would notice a problem), but as few as possible.
     list.sort(
       (a, b) =>
         Number(a.device.outageInstalls === 0) - Number(b.device.outageInstalls === 0) ||
         a.device.outageInstalls - b.device.outageInstalls ||
-        (a.device.nn ?? 0) - (b.device.nn ?? 0),
+        (a.device.nn ?? 0) - (b.device.nn ?? 0) ||
+        a.device.host.localeCompare(b.device.host),
     );
-    for (const w of list.slice(0, Math.max(0, options.canariesPerBoard - already))) {
-      w.device.phase = "canary";
-      w.device.reason = `canary for ${board || "unknown board"}`;
+  }
+  // Bigger classes first, so a cap still samples the common hardware.
+  const classes = [...byClass.keys()].sort(
+    (a, b) =>
+      (byClass.get(b) as Work[]).length - (byClass.get(a) as Work[]).length || a.localeCompare(b),
+  );
+  const chosenCanaries = new Set<Work>();
+  const canaryAnchors = new Set<string>();
+  const takeCanary = (list: Work[], key: string): boolean => {
+    // Spread across upstream routers too, when the class has the choice.
+    const next =
+      list.find((w) => !chosenCanaries.has(w) && !canaryAnchors.has(w.device.anchorRouter ?? "")) ??
+      list.find((w) => !chosenCanaries.has(w));
+    if (!next) return false;
+    chosenCanaries.add(next);
+    canaryAnchors.add(next.device.anchorRouter ?? "");
+    next.device.phase = "canary";
+    const installs = next.device.outageInstalls;
+    next.device.reason = `auto canary: ${key}, ${installs} install${installs === 1 ? "" : "s"} at risk`;
+    return true;
+  };
+  let autoCanaries = 0;
+  while (autoCanaries < options.canaries) {
+    let picked = false;
+    for (const key of classes) {
+      if (autoCanaries >= options.canaries) break;
+      if (takeCanary(byClass.get(key) as Work[], key)) {
+        autoCanaries += 1;
+        picked = true;
+      }
     }
+    if (!picked) break;
+  }
+  if (options.canaries > 0 && byClass.size === 0) {
+    if (planned.some((d) => d.phase === "automatic" || d.phase === "attended"))
+      warnings.push(
+        "no automatic canaries: no leaf device needs the upgrade (everything is attended, manual or skipped)",
+      );
+  } else if (autoCanaries < options.canaries) {
+    warnings.push(
+      `automatic canaries: ${autoCanaries} of ${options.canaries}: no more leaf devices to pick`,
+    );
   }
 
   // ── Waves ──────────────────────────────────────────────────────────────
@@ -704,6 +750,23 @@ export function toMarkdown(plan: UpgradePlan): string {
     "",
   ];
 
+  const canaries = plan.devices.filter((d) => d.phase === "canary");
+  if (canaries.length) {
+    lines.push(
+      `## Canaries (${canaries.length})`,
+      "",
+      "First devices through the upgrade. Automatic ones are one per board/architecture class, least installs first; `--canary-nn` adds a device someone can reach.",
+      "",
+      "| NN | Host | Board | Arch | Installs at risk | Why |",
+      "|---|---|---|---|---:|---|",
+      ...sortForReport(canaries).map(
+        (d) =>
+          `| ${d.nn ?? "?"} | ${d.host} | ${d.boardName} | ${d.architecture} | ${d.outageInstalls} | ${d.reason} |`,
+      ),
+      "",
+    );
+  }
+
   const nights = [...new Set(plan.waves.map((w) => w.night))];
   for (const night of nights) {
     const waves = plan.waves.filter((w) => w.night === night);
@@ -795,8 +858,9 @@ Read-only: plans which devices to upgrade and in what order. Connects to no devi
   --planner-config FILE     named canary / attended / exclude NNs (default FLEET_UPGRADE_PLANNER, else
                             planner.json next to this script)
   --no-planner-config       don't read one
-  --canaries-per-board N    leaf canaries per board (default: planner.json's, else ${DEFAULT_OPTIONS.canariesPerBoard})
-  --canary-nn 227,1934      add canaries for this plan (if they're leaves)
+  --canaries N              automatic leaf canaries, one board/architecture class at a time
+                            (default ${DEFAULT_OPTIONS.canaries}; 0 disables them)
+  --canary-nn 227,1934      add a canary for this plan (only if it's a leaf)
   --attended-nn 2282        add NNs whose devices are always attended (e.g. hubs)
   --exclude-nn 1,2          add NNs to leave out
   --mgmt-nn N               NN the upgrade is run from (default FLEET_MGMT_NN; required; "none" to plan
@@ -818,7 +882,7 @@ async function main(): Promise<void> {
       "attended-above": { type: "string" },
       "waves-per-night": { type: "string" },
       "attended-per-night": { type: "string" },
-      "canaries-per-board": { type: "string" },
+      canaries: { type: "string" },
       "canary-nn": { type: "string" },
       "attended-nn": { type: "string" },
       "exclude-nn": { type: "string" },
@@ -850,13 +914,13 @@ async function main(): Promise<void> {
       ? emptyPlannerConfig()
       : loadPlannerConfig(plannerConfigFile(args["planner-config"])),
     {
-      canaries: numberList(args["canary-nn"]),
       attended: numberList(args["attended-nn"]),
       exclude: numberList(args["exclude-nn"]),
     },
   );
+  const canaries = withCanaryNns(config, numberList(args["canary-nn"]));
   const nnNotes: Record<string, string> = {};
-  for (const list of [config.canaries, config.attended, config.exclude])
+  for (const list of [canaries, config.attended, config.exclude])
     for (const [nn, why] of list) nnNotes[String(nn)] = why;
   const options: PlanOptions = {
     versions: loadVersionPolicy(versionsFile(args.versions)),
@@ -868,11 +932,8 @@ async function main(): Promise<void> {
       1,
       int(args["attended-per-night"], DEFAULT_OPTIONS.attendedPerNight),
     ),
-    canariesPerBoard: int(
-      args["canaries-per-board"],
-      config.canariesPerBoard ?? DEFAULT_OPTIONS.canariesPerBoard,
-    ),
-    canaryNns: [...config.canaries.keys()],
+    canaries: int(args.canaries, DEFAULT_OPTIONS.canaries),
+    canaryNns: [...canaries.keys()],
     attendedNns: [...config.attended.keys()],
     excludeNns: [...config.exclude.keys()],
     nnNotes,
@@ -880,7 +941,7 @@ async function main(): Promise<void> {
     mgmtNns: resolveMgmtNns(args["mgmt-nn"]),
   };
   console.log(
-    `Named NNs: ${config.canaries.size} canaries, ${config.attended.size} attended, ${config.exclude.size} excluded (${config.file})`,
+    `Named NNs: ${canaries.size} canaries (--canary-nn), ${config.attended.size} attended, ${config.exclude.size} excluded (${config.file})`,
   );
   console.log(
     `Runner at NN ${options.mgmtNns.join(",") || "none (--mgmt-nn none): devices on its path aren't flagged"}`,

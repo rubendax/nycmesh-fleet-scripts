@@ -7,52 +7,61 @@ import {
   plannerConfigFile,
   resolveMgmtNns,
   validatePlannerConfig,
+  withCanaryNns,
   withCommandLineNns,
 } from "./planner-config.ts";
 
 describe("planner.json", () => {
   it("the one in git is valid", () => {
     const config = loadPlannerConfig(DEFAULT_PLANNER_FILE);
-    expect(config.canaries.size).toBeGreaterThan(0);
+    expect(config.file).toBe(DEFAULT_PLANNER_FILE);
   });
 
   it("reads lists of NN → reason", () => {
     const config = validatePlannerConfig(
       {
         _help: ["anything"],
-        canariesPerBoard: 0,
-        canaries: { "116": "Alice can reach the roof" },
         attended: { "2282": " hub " },
+        exclude: { "116": "spare router" },
       },
       "p.json",
     );
-    expect([...config.canaries]).toEqual([[116, "Alice can reach the roof"]]);
     expect([...config.attended]).toEqual([[2282, "hub"]]);
-    expect(config.exclude.size).toBe(0);
-    expect(config.canariesPerBoard).toBe(0);
+    expect([...config.exclude]).toEqual([[116, "spare router"]]);
   });
 
-  it("rejects typos, missing reasons and NNs in two lists", () => {
+  it("rejects typos, missing reasons, NNs in two lists, and old canary keys", () => {
     const bad = (raw: unknown) => () => validatePlannerConfig(raw, "p.json");
-    expect(bad({ canary: {} })).toThrow(/unknown key "canary"/);
-    expect(bad({ canaries: [116] })).toThrow(/"canaries" must be an object/);
-    expect(bad({ canaries: { "116": "" } })).toThrow(/NN 116 needs a reason/);
-    expect(bad({ canaries: { abc: "x" } })).toThrow(/"abc" isn't an NN/);
-    expect(bad({ canaries: { "116": "x" }, exclude: { "116": "y" } })).toThrow(
-      /NN 116 is in both "canaries" and "exclude"/,
+    expect(bad({ attend: {} })).toThrow(/unknown key "attend"/);
+    expect(bad({ attended: [116] })).toThrow(/"attended" must be an object/);
+    expect(bad({ attended: { "116": "" } })).toThrow(/NN 116 needs a reason/);
+    expect(bad({ attended: { abc: "x" } })).toThrow(/"abc" isn't an NN/);
+    expect(bad({ attended: { "116": "x" }, exclude: { "116": "y" } })).toThrow(
+      /NN 116 is in both "attended" and "exclude"/,
     );
-    expect(bad({ canariesPerBoard: -1 })).toThrow(/canariesPerBoard/);
+    expect(bad({ canaries: { "116": "Alice can reach the roof" } })).toThrow(/no longer read/);
+    expect(bad({ canariesPerBoard: 0 })).toThrow(/no longer read/);
   });
 
   it("adds command-line NNs, refusing ones the file puts in another list", () => {
     const config = validatePlannerConfig({ attended: { "2282": "hub" } }, "p.json");
-    const merged = withCommandLineNns(config, { canaries: [227], attended: [2282], exclude: [] });
-    expect(merged.canaries.get(227)).toBe("--canary-nn on the command line");
+    const merged = withCommandLineNns(config, { attended: [2282], exclude: [227] });
+    expect(merged.exclude.get(227)).toBe("--exclude-nn on the command line");
     expect(merged.attended.get(2282)).toBe("hub");
-    expect(config.canaries.size).toBe(0); // the original isn't changed
-    expect(() =>
-      withCommandLineNns(config, { canaries: [2282], attended: [], exclude: [] }),
-    ).toThrow(/--canary-nn 2282: NN 2282 is in "attended" \(hub\)/);
+    expect(config.exclude.size).toBe(0); // the original isn't changed
+    expect(() => withCommandLineNns(config, { attended: [], exclude: [2282] })).toThrow(
+      /--exclude-nn 2282: NN 2282 is in "attended" \(hub\)/,
+    );
+  });
+
+  it("adds --canary-nn for one plan, refusing attended or excluded NNs", () => {
+    const config = validatePlannerConfig(
+      { attended: { "2282": "hub" }, exclude: { "116": "spare" } },
+      "p.json",
+    );
+    expect([...withCanaryNns(config, [227])]).toEqual([[227, "--canary-nn on the command line"]]);
+    expect(() => withCanaryNns(config, [2282])).toThrow(/NN 2282 is in "attended"/);
+    expect(() => withCanaryNns(config, [116])).toThrow(/NN 116 is in "exclude"/);
   });
 
   it("uses --planner-config, then FLEET_UPGRADE_PLANNER, then the default", () => {

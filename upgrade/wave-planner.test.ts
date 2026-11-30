@@ -84,7 +84,7 @@ const devices: InventoryDevice[] = [
 const options = (overrides: Partial<PlanOptions> = {}): PlanOptions => ({
   ...DEFAULT_OPTIONS,
   versions: TEST_VERSIONS,
-  canariesPerBoard: 0,
+  canaries: 0,
   attendedAbove: 5,
   ...overrides,
 });
@@ -249,19 +249,40 @@ describe("planUpgrade", () => {
     expect(new Set(automatic.map((w) => w.night)).size).toBe(automatic.length);
   });
 
-  it("picks leaf canaries per board and honours --canary-nn", () => {
-    const { devices: out, waves } = plan({ canariesPerBoard: 1, canaryNns: [8, 7] });
+  it("picks leaf canaries automatically, and honours --canary-nn", () => {
+    const { devices: out, waves } = plan({ canaries: 1, canaryNns: [8, 7] });
     const canaries = out.filter((d) => d.phase === "canary");
-    // NN 7 is a leaf; NN 8 is v7 (manual). One more leaf per board: none left for the OmniTik board.
-    expect(canaries.map((d) => d.host)).toEqual(["10.69.0.7"]);
-    expect(canaries[0].reason).toBe("named canary: --canary-nn");
+    // NN 7 is named; the automatic one is the next leaf (NN 5, 1 install).
+    expect(canaries.map((d) => d.host)).toEqual(["10.69.0.5", "10.69.0.7"]);
+    expect(find(out, "10.69.0.7").reason).toBe("named canary: --canary-nn");
+    expect(find(out, "10.69.0.5").reason).toBe(
+      "auto canary: OmniTIK 5 PoE ac (mipsbe), 1 install at risk",
+    );
     expect(waves[0].phase).toBe("canary");
     // NN 8 (v7, manual) can't be a canary, and says so.
-    expect(plan({ canaryNns: [8] }).warnings).toEqual([
+    expect(plan({ canaries: 0, canaryNns: [8] }).warnings).toEqual([
       "named canary NN 8: no canary there: 10.69.0.8 is manual (RouterOS v7: upgrade by hand to 7.23.8+ / 7.24.3+ / 7.25+)",
     ]);
     // Neighbours of a router that's being upgraded aren't leaves.
     expect(find(out, "10.70.3.10").phase).toBe("automatic");
+  });
+
+  it("takes automatic canaries from different board/architecture classes first", () => {
+    const mixed = devices.map((device) =>
+      device.host === "10.69.0.5"
+        ? { ...device, boardName: "Cube 60G ac", architecture: "arm" }
+        : device.host === "10.69.0.6"
+          ? { ...device, boardName: "SXTsq 5 ac", architecture: "arm" }
+          : device,
+    );
+    const result = planUpgrade({
+      devices: mixed,
+      topology,
+      activeByNn,
+      options: options({ canaries: 2 }),
+    });
+    const canaries = result.devices.filter((d) => d.phase === "canary");
+    expect(new Set(canaries.map((d) => d.boardName)).size).toBe(2);
   });
 
   it("warns when an automatic device sits behind a manual one", () => {
