@@ -52,7 +52,10 @@
  * --window (default 03:00-06:00, local time) unless --ignore-window. With
  * --wait-for-window, a run started before the window waits for it to open
  * (only before the first wave, and for at most 12 hours).
- * Attended waves ask for confirmation first (--confirm asks for every wave).
+ * Attended waves ask first (--confirm asks for every wave), showing why the
+ * device needs a person, what goes down with it and what preflight saw: y
+ * reboots, s skips it (it stays on its old version; the next run asks
+ * again), anything else stops the run. Without a terminal, it stops.
  * --reboot refuses to run unless FLEET_MGMT_NN matches the NN the plan was
  * made for (the plan's attended devices depend on where the runner is).
  * Ctrl-C: the wave being rebooted is finished and checked, then the run stops;
@@ -323,6 +326,8 @@ export type DeviceState =
   | "upgraded"
   /** Couldn't be reached to send the reboot: still on its old version. Not a failure. */
   | "not-rebooted"
+  /** A person answered "skip" at the prompt: still on its old version; the next run asks again. */
+  | "skipped"
   | "failed";
 
 export interface DeviceRun {
@@ -923,16 +928,16 @@ export interface WaveOptions extends RunnerOptions {
   ignoreWindow: boolean;
   /** Before the first wave, wait for the window to open instead of stopping. */
   waitForWindow?: boolean;
-  /** Ask before every wave; attended waves always ask unless noConfirm. */
+  /** Ask before every wave; attended waves always ask. */
   confirmAll: boolean;
-  noConfirm: boolean;
   maxPreflightFailed: number;
   workers: number;
   /** Checked before each wave: Ctrl-C. */
   shouldStop?: () => boolean;
   /** Tests only. */
   now?: () => Date;
-  ask?: (question: string) => Promise<boolean>;
+  /** The answer typed at a wave's prompt. */
+  ask?: (question: string) => Promise<string>;
   log?: (line: string) => void;
   sleepMs?: (ms: number) => Promise<void>;
 }
@@ -953,6 +958,8 @@ export async function runWaves(
   const events = path.join(options.outDir, "events.jsonl");
   const record = (run: DeviceRun) => appendFileSync(events, `${JSON.stringify(run)}\n`);
   const all: DeviceRun[] = [];
+  /** Hosts a person skipped at the prompt in this run. */
+  const skipped = new Set<string>();
   const waves = [...new Set(devices.map((d) => d.wave as number))].sort((a, b) => a - b);
 
   for (const wave of waves) {
@@ -1038,12 +1045,40 @@ export async function runWaves(
       continue;
     }
 
-    if (!options.noConfirm && (attended || options.confirmAll)) {
-      const ask = options.ask ?? askYesNo;
-      const names = ready.map((r) => `NN ${r.nn} ${r.identity}`).join(", ");
-      if (!(await ask(`Reboot wave ${wave} (${ready.length}): ${names}? [y/N] `))) {
+    if (attended || options.confirmAll) {
+      const ask = options.ask ?? askAtTerminal;
+      const byHost = new Map(members.map((d) => [d.host, d]));
+      const answer = parseAnswer(
+        await ask(
+          waveQuestion(
+            wave,
+            ready.map((run) => ({ run, planned: byHost.get(run.host) as PlannedDevice })),
+            skipped,
+          ),
+        ),
+      );
+      if (answer === "stop") {
         runs.forEach(record);
         return { devices: all, stoppedAt: wave, stopReason: `wave ${wave} not confirmed` };
+      }
+      if (answer === "skip") {
+        for (const run of ready) {
+          run.state = "skipped";
+          run.notes.push("skipped at the prompt; still on its old version");
+          skipped.add(run.host);
+        }
+        runs.forEach(record);
+        log(`Wave ${wave}: skipped ${ready.map((r) => `NN ${r.nn} ${r.identity}`).join(", ")}`);
+        continue;
+      }
+      // An answer can take a while: don't start rebooting after the window has closed.
+      if (!options.ignoreWindow && !inWindow(options.window, now())) {
+        runs.forEach(record);
+        return {
+          devices: all,
+          stoppedAt: wave,
+          stopReason: `the ${options.window} window closed while wave ${wave} waited for an answer`,
+        };
       }
     }
 
@@ -1081,10 +1116,71 @@ export async function runWaves(
   return { devices: all, stoppedAt: null, stopReason: "" };
 }
 
-async function askYesNo(question: string): Promise<boolean> {
+export type Answer = "reboot" | "skip" | "stop";
+
+/** y / yes: reboot. s / skip: skip it, carry on. Anything else, including nothing: stop. */
+export function parseAnswer(raw: string): Answer {
+  const answer = raw.trim().toLowerCase();
+  if (answer === "y" || answer === "yes") return "reboot";
+  if (answer === "s" || answer === "skip") return "skip";
+  return "stop";
+}
+
+/**
+ * What a person needs to decide on a wave: for each device, why it needs a
+ * person, what goes down with it, what its preflight saw, and whether it
+ * should have come after something skipped earlier in this run.
+ */
+export function waveQuestion(
+  wave: number,
+  devices: { run: DeviceRun; planned: PlannedDevice }[],
+  skippedEarlier: ReadonlySet<string> = new Set(),
+): string {
+  const lines = [
+    `\nWave ${wave} (${devices[0]?.planned.phase ?? "?"}): ${devices.length} device${devices.length === 1 ? "" : "s"}`,
+  ];
+  for (const { run, planned } of devices) {
+    lines.push(
+      `  NN ${run.nn ?? "?"} ${run.identity} ${run.address ?? run.host} (${planned.boardName || "?"}, ${planned.rosVersion || "?"})`,
+    );
+    if (planned.reason) lines.push(`    why a person decides: ${planned.reason}`);
+    const installs = planned.outageInstalls ?? 0;
+    const others = (planned.outageNns ?? []).filter((nn) => nn !== planned.nn);
+    const shown = others.slice(0, 12).join(", ");
+    lines.push(
+      `    while it reboots: ${installs} install${installs === 1 ? "" : "s"} lose internet${
+        others.length
+          ? `, at NNs ${planned.nn ?? "?"} and ${shown}${others.length > 12 ? ` (+${others.length - 12} more)` : ""}`
+          : ""
+      }`,
+    );
+    if ((planned.cutsOffManagement ?? 0) > 0) {
+      lines.push(
+        `    the runner also loses ${planned.cutsOffManagement} more router${planned.cutsOffManagement === 1 ? "" : "s"} until it's back`,
+      );
+    }
+    for (const note of run.notes) lines.push(`    ${note}`);
+    const strandedBehind = (planned.after ?? []).filter((host) => skippedEarlier.has(host));
+    if (strandedBehind.length) {
+      lines.push(
+        `    WARNING: it should go after ${strandedBehind.join(", ")}, skipped earlier in this run. If it doesn't come back, ${strandedBehind.length === 1 ? "that device is" : "those devices are"} cut off behind it, not upgraded.`,
+      );
+    }
+  }
+  const what = devices.length === 1 ? "it" : "them";
+  lines.push(`Reboot ${what}? [y]es / [s]kip ${what} and carry on / [N]o, stop here: `);
+  return lines.join("\n");
+}
+
+/** Asks at the terminal. Without one (cron, a pipe) there's no person to answer: stop. */
+async function askAtTerminal(question: string): Promise<string> {
+  if (!process.stdin.isTTY) {
+    console.log(`${question}\n(no terminal to answer at: stopping)`);
+    return "";
+  }
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    return /^y(es)?$/i.test((await rl.question(question)).trim());
+    return await rl.question(question);
   } finally {
     rl.close();
   }
@@ -1115,8 +1211,8 @@ Options:
   --window HH:MM-HH:MM      only start waves inside this local-time window (default 03:00-06:00)
   --ignore-window           start waves at any time
   --wait-for-window         started before the window: wait for it to open (at most 12 h), then go
-  --confirm                 ask before every wave (attended waves always ask)
-  --no-confirm              never ask, not even for attended waves
+  --confirm                 ask before every wave (attended waves always ask: y reboots, s skips
+                            the wave and carries on, anything else stops)
   --binary-backup           also save and download a binary backup before rebooting (uses flash)
   --reboot-timeout N        seconds to wait for a device to come back (default 900)
   --settle-timeout N        seconds to wait for OSPF/interfaces/wireless to return (default 600)
@@ -1147,7 +1243,6 @@ async function main(): Promise<void> {
       "ignore-window": { type: "boolean", default: false },
       "wait-for-window": { type: "boolean", default: false },
       confirm: { type: "boolean", default: false },
-      "no-confirm": { type: "boolean", default: false },
       "binary-backup": { type: "boolean", default: false },
       "reboot-timeout": { type: "string", default: "900" },
       "settle-timeout": { type: "string", default: "600" },
@@ -1238,7 +1333,6 @@ async function main(): Promise<void> {
     ignoreWindow: args["ignore-window"],
     waitForWindow: args["wait-for-window"],
     confirmAll: args.confirm,
-    noConfirm: args["no-confirm"],
     maxPreflightFailed: float(args["max-preflight-failed"]),
     workers: Math.max(1, Number.parseInt(args.workers, 10) || 16),
   };
@@ -1271,6 +1365,12 @@ async function main(): Promise<void> {
   for (const run of result.devices) counts.set(run.state, (counts.get(run.state) ?? 0) + 1);
   console.log("");
   for (const [state, count] of counts) console.log(`  ${state.padEnd(17)} ${count}`);
+  const skippedHere = result.devices.filter((d) => d.state === "skipped");
+  if (skippedHere.length) {
+    console.log(
+      `\nSkipped at the prompt (still on their old version; the next run asks again): ${skippedHere.map((d) => `NN ${d.nn} ${d.host}`).join(", ")}`,
+    );
+  }
   const warned = result.devices.filter((d) => d.warnings?.length);
   if (warned.length) {
     console.log("\nWarnings (healthy, but look at these):");

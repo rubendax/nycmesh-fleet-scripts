@@ -118,7 +118,7 @@ pnpm upgrade:fleet --phase canary --reboot
 pnpm upgrade:fleet --phase automatic --reboot
 ```
 
-Then the attended devices. This asks before each one:
+Then the attended devices, on their own night(s). See [The attended night](#the-attended-night) first.
 
 ```bash
 pnpm upgrade:fleet --phase attended --reboot
@@ -306,13 +306,38 @@ Other behaviour:
   `--ignore-window`. With `--wait-for-window`, a run started early waits for the window to open (before
   the first wave only, and at most 12 hours). A later wave that would start after the window closes
   stops the run as usual. `caffeinate -i` in front keeps a Mac from sleeping while it waits.
-- **Confirmation:** attended waves ask first; `--confirm` asks for every wave.
+- **Confirmation:** attended waves always ask first (see [The attended night](#the-attended-night));
+  `--confirm` asks for every wave, where `s` skips the whole wave.
 - **Ctrl-C (the safe stop):** press once. If the wave is already rebooting, it is finished and checked,
   then the run stops. If pressed during a wave's preflight, that wave isn't rebooted. (Under pnpm one press
   arrives twice in the same millisecond, so a second SIGINT within 1.5 s counts as the same press; see
   `lib/routeros/cli.ts`.) Pressing again, later, quits
   at once: devices already rebooted still upgrade, but nothing checks them, so run
   `pnpm check:fleet-upgrade` afterwards.
+
+## The attended night
+
+Attended devices are the ones where one stuck reboot hurts most: hubs whose outage cuts off more than
+`--attended-above` installs, devices on the runner's own path to the fleet, and the NNs in `planner.json`'s
+`attended`. They go one at a time, smallest outage first, and the runner asks before each one.
+
+Before the night:
+
+- Read the plan's attended waves (`upgrade-plan-*.md`): which hubs, and which NNs go down with each.
+- Have someone who can get to the bigger hubs reachable by phone, and know who to tell if one doesn't come back.
+- Run it from a terminal you're sitting at. Without one, attended waves stop instead of rebooting.
+
+At each prompt you see the device, why it's attended, the installs and NNs that lose internet while it
+reboots, whether the runner loses access to other routers, and what preflight saw (OSPF, wireless peers,
+internet). Then:
+
+- `y`: reboot it.
+- `s`: skip it and carry on with the next one. It stays on its old version, and the next run asks again.
+  If a later device should have gone after it, that device's prompt warns you: if the later one doesn't come
+  back, the skipped one is cut off behind it, not upgraded.
+- Anything else (or Enter): stop the run here.
+
+The window is checked again after you answer, so a prompt left waiting won't reboot anything after it closes.
 
 ## Device access
 

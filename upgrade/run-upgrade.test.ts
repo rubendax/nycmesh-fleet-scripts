@@ -18,6 +18,7 @@ import {
   lostPackages,
   minutesUntilWindow,
   missingFromBaseline,
+  parseAnswer,
   parseNeighbors,
   parseRegistrations,
   parseRunningStatic,
@@ -321,7 +322,6 @@ function options(overrides: Partial<WaveOptions> = {}): WaveOptions {
     window: "00:00-23:59",
     ignoreWindow: false,
     confirmAll: false,
-    noConfirm: false,
     maxPreflightFailed: 0.2,
     workers: 4,
     log: () => {},
@@ -518,21 +518,103 @@ describe("runWaves", () => {
     expect(minutesUntilWindow("23:00-04:00", new Date(2026, 10, 7, 22, 30))).toBe(30);
   });
 
-  it("asks before attended waves, and stops on no", async () => {
+  it("asks before attended waves, and stops on no (or no answer)", async () => {
+    for (const answer of ["n", "", "q"]) {
+      const a = await device(2, 1, () => {}, "attended");
+      const questions: string[] = [];
+      const result = await runWaves(
+        [a.planned],
+        login,
+        options({
+          ask: async (q) => {
+            questions.push(q);
+            return answer;
+          },
+        }),
+      );
+      expect(questions[0]).toMatch(
+        /Wave 1 \(attended\): 1 device\n {2}NN 2 nycmesh-2-omni 10\.69\.0\.2/,
+      );
+      expect(result.stopReason).toMatch(/not confirmed/);
+      expect(a.fake.reboots).toBe(0);
+    }
+  });
+
+  it("shows why the device needs a person, what goes down with it, and what preflight saw", async () => {
     const a = await device(2, 1, () => {}, "attended");
+    Object.assign(a.planned, {
+      reason: "named attended: hub with backup paths",
+      outageNns: [2, 3, 4],
+      outageInstalls: 7,
+      cutsOffManagement: 2,
+      after: [],
+    });
     const questions: string[] = [];
-    const result = await runWaves(
+    await runWaves(
       [a.planned],
       login,
       options({
         ask: async (q) => {
           questions.push(q);
-          return false;
+          return "y";
         },
       }),
     );
-    expect(questions[0]).toMatch(/Reboot wave 1 \(1\): NN 2 nycmesh-2-omni/);
-    expect(result.stopReason).toMatch(/not confirmed/);
+    const q = questions[0];
+    expect(q).toContain("why a person decides: named attended: hub with backup paths");
+    expect(q).toContain("while it reboots: 7 installs lose internet, at NNs 2 and 3, 4");
+    expect(q).toContain("the runner also loses 2 more routers until it's back");
+    expect(q).toMatch(/baseline: OSPF/);
+    expect(q).toMatch(/internet before: device ok/);
+    expect(q).toMatch(/\[y\]es \/ \[s\]kip it and carry on \/ \[N\]o, stop here/);
+    expect(a.fake.reboots).toBe(1);
+  });
+
+  it("skips a device on s and carries on, warning about anything that should have come after it", async () => {
+    const hub = await device(2, 1, () => {}, "attended");
+    const behind = await device(3, 2, () => {}, "attended");
+    Object.assign(behind.planned, { after: ["10.69.0.2"] });
+    const questions: string[] = [];
+    const answers = ["s", "y"];
+    const result = await runWaves(
+      [hub.planned, behind.planned],
+      login,
+      options({
+        ask: async (q) => {
+          questions.push(q);
+          return answers.shift() as string;
+        },
+      }),
+    );
+    expect(result.stopReason).toBe("");
+    expect(result.devices.map((d) => [d.host, d.state])).toEqual([
+      ["10.69.0.2", "skipped"],
+      ["10.69.0.3", "upgraded"],
+    ]);
+    expect(hub.fake.reboots).toBe(0);
+    expect(behind.fake.reboots).toBe(1);
+    expect(questions[0]).not.toMatch(/WARNING/);
+    expect(questions[1]).toMatch(
+      /WARNING: it should go after 10\.69\.0\.2, skipped earlier in this run\. If it doesn't come back, that device is cut off/,
+    );
+  });
+
+  it("doesn't reboot if the window closed while waiting for an answer", async () => {
+    const a = await device(2, 1, () => {}, "attended");
+    let clock = new Date(2026, 10, 7, 4, 0);
+    const result = await runWaves(
+      [a.planned],
+      login,
+      options({
+        window: "03:00-06:00",
+        now: () => clock,
+        ask: async () => {
+          clock = new Date(2026, 10, 7, 6, 30); // someone answered late
+          return "y";
+        },
+      }),
+    );
+    expect(result.stopReason).toMatch(/window closed while wave 1 waited for an answer/);
     expect(a.fake.reboots).toBe(0);
   });
 
@@ -906,5 +988,15 @@ describe("runWaves", () => {
     await runWaves([a.planned], login, options({ binaryBackup: true }));
     const allowed = new Set<string>(Object.values(UPGRADE_COMMANDS));
     expect(a.fake.commands.filter((c) => !allowed.has(c))).toEqual([]);
+  });
+});
+
+describe("parseAnswer", () => {
+  it("reboots only on y, skips on s, and stops on anything else", () => {
+    expect(parseAnswer("y")).toBe("reboot");
+    expect(parseAnswer(" YES\n")).toBe("reboot");
+    expect(parseAnswer("s")).toBe("skip");
+    expect(parseAnswer("skip")).toBe("skip");
+    for (const raw of ["", "n", "no", "q", "yy", "sure"]) expect(parseAnswer(raw)).toBe("stop");
   });
 });
