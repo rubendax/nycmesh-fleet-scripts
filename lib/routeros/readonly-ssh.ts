@@ -22,6 +22,8 @@
 
 import { Client, type ClientChannel, type ConnectConfig } from "ssh2";
 
+import { type HostKeyCheck, hostVerifier } from "./known-hosts.ts";
+
 export const READ_ONLY_COMMANDS = {
   identity: "/system identity print",
   resource: "/system resource print",
@@ -98,9 +100,17 @@ export function openReadOnlySession(
   host: string,
   login: SshLogin,
   connectTimeoutSec: number,
+  /**
+   * Default "learn": the survey records the key of a device it reaches for the
+   * first time (known-hosts.ts). A changed key is refused either way.
+   */
+  hostKey: HostKeyCheck = { policy: "learn" },
+  /** Tests only. */
+  port = 22,
 ): Promise<ReadOnlySession> {
   return new Promise((resolve, reject) => {
     const client = new Client();
+    const verifier = hostVerifier(host, hostKey);
     let settled = false;
 
     client.on("ready", () => {
@@ -113,17 +123,25 @@ export function openReadOnlySession(
     client.on("error", (err) => {
       if (!settled) {
         settled = true;
-        reject(new Error(`SSH connection to ${host} failed: ${err.message}`));
+        const refused = verifier.refused();
+        reject(
+          refused
+            ? Object.assign(refused, {
+                message: `SSH connection to ${host} refused: ${refused.message}`,
+              })
+            : new Error(`SSH connection to ${host} failed: ${err.message}`),
+        );
       }
     });
 
     client.connect({
       host,
-      port: 22,
+      port,
       username: login.username,
       password: login.password,
       readyTimeout: connectTimeoutSec * 1000,
       algorithms: SSH_ALGORITHMS,
+      hostVerifier: verifier.verify,
     });
   });
 }

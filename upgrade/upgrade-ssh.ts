@@ -76,8 +76,10 @@ export async function openUpgradeSession(
   connectTimeoutSec: number,
   /** Tests only. */
   port = 22,
+  /** The address whose recorded host key it must present (a device that moved); default `host`. */
+  keyOf: string = host,
 ): Promise<UpgradeSession> {
-  const conn = await connect(host, login, connectTimeoutSec, port);
+  const conn = await connect(host, login, connectTimeoutSec, port, { policy: "require", keyOf });
   const send = (key: UpgradeCommand, timeoutSec: number, answer?: Parameters<typeof exec>[3]) => {
     const command = UPGRADE_COMMANDS[key];
     if (!ALLOWED.has(command)) throw new Error(`Refusing to send ${command}`);

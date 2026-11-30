@@ -7,7 +7,10 @@ checks that every fix keeps to it:
 - **Check by default.** Nothing changes without `--apply`.
 - **Targets from the survey.** Every fix looks at devices in the newest full survey's inventory (`--inventory` for
   another), narrowed with `--nn` / `--host`. A device is only changed if it answers with the identity the survey
-  saw; one the inventory has no identity for (or a `--host` it doesn't know) is checked but never changed.
+  saw *and* the SSH host key the survey recorded; one the inventory has no identity for (or a `--host` it
+  doesn't know) is checked but never changed. A device with no recorded host key is `unreachable` (run
+  `pnpm survey:fleet` first); one whose key changed is an `error`, so an `--apply` run stops. See
+  [SSH host keys](../README.md#ssh-host-keys).
 - **No fleet-wide change by accident.** `--apply` needs `--nn` / `--host`, or `--all`, which then asks you to type
   the number of devices. Without a terminal, `--all --apply` doesn't go ahead.
 - **One fixed command list per tool** in its `*-ssh.ts`, so you can read exactly what it could send. It includes

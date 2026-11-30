@@ -5,6 +5,11 @@
 - **Which devices:** every OSPF router in the live LSDB with a 10.69 management address, plus the MikroTiks those
   routers see as IP neighbours (bridged radios). Exits, Supernodes and POPs are skipped unless `--include-core`;
   `SKIPPED_HOSTS` in [`fleet-survey.ts`](fleet-survey.ts) lists the hosts never contacted on purpose.
+- **SSH host keys:** the first time it reaches a device, it records the device's host key in
+  `data/known-hosts.json`. The other tools refuse to log in to a device whose key the survey hasn't recorded,
+  or whose key changed. If a device was replaced or reset, confirm that, then accept its new key by address
+  with `--accept-new-host-key 10.69.X.Y` (one survey, or a `--retry`). See the
+  [top-level README](../README.md#ssh-host-keys).
 - **What it reads:** identity, resource, routerboard, packages, interfaces, neighbours and `/export`, through
   [`lib/routeros/readonly-ssh.ts`](../lib/routeros/readonly-ssh.ts), which can only send a fixed list of
   `print`/`export` commands (no passwords: RouterOS 6 exports use `hide-sensitive`).
@@ -20,6 +25,7 @@
 | A few nodes | `pnpm survey:fleet --nn 227,1932` |
 | Everything | `pnpm survey:fleet` |
 | Finish an interrupted run (re-survey what failed) | `pnpm survey:fleet --retry data/<stamp>` |
+| Accept a device's new host key, after finding out why it changed | `pnpm survey:fleet --nn 227 --accept-new-host-key 10.69.2.27` |
 
 ## Vulnerability report
 

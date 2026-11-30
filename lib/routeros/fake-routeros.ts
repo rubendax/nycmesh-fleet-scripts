@@ -16,6 +16,8 @@ export interface FakeOptions {
   version?: string;
   arch?: string;
   password?: string;
+  /** A different host key (newTestHostKey()); default: the one key every fake shares. */
+  hostKey?: string;
 }
 
 /**
@@ -24,12 +26,24 @@ export interface FakeOptions {
  */
 let cachedHostKey: string | null = null;
 function testHostKey(): string {
-  for (let attempt = 0; cachedHostKey === null && attempt < 20; attempt++) {
-    const key = utils.generateKeyPairSync("ed25519").private;
-    if (!(utils.parseKey(key) instanceof Error)) cachedHostKey = key;
-  }
-  if (cachedHostKey === null) throw new Error("couldn't generate a test host key");
+  cachedHostKey ??= newTestHostKey();
   return cachedHostKey;
+}
+
+/** A fresh ed25519 host key, e.g. for a fake that isn't the device the survey saw. */
+export function newTestHostKey(): string {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const key = utils.generateKeyPairSync("ed25519").private;
+    if (!(utils.parseKey(key) instanceof Error)) return key;
+  }
+  throw new Error("couldn't generate a test host key");
+}
+
+/** The public key blob of a host key (default: the shared one), as SSH presents it. */
+export function testHostPublicKey(privateKey: string = testHostKey()): Buffer {
+  const parsed = utils.parseKey(privateKey);
+  if (parsed instanceof Error) throw parsed;
+  return (Array.isArray(parsed) ? parsed[0] : parsed).getPublicSSH();
 }
 
 export class FakeRouterOs {
@@ -39,6 +53,8 @@ export class FakeRouterOs {
   password: string;
   bootedAt = Date.now() - 7 * 24 * 3600 * 1000;
   commands: string[] = [];
+  /** Login attempts that reached it (a refused host key means none: the password was never sent). */
+  authAttempts = 0;
   sftpOps: string[] = [];
   files = new Map<string, Buffer>([["/skins", Buffer.alloc(0)]]);
   dirs = new Set(["/skins"]);
@@ -94,7 +110,7 @@ export class FakeRouterOs {
     this.version = options.version ?? "6.49.18 (long-term)";
     this.arch = options.arch ?? "mipsbe";
     this.password = options.password ?? "pw";
-    const hostKey = testHostKey();
+    const hostKey = options.hostKey ?? testHostKey();
     this.server = new Server({ hostKeys: [hostKey] }, (client) => {
       client.on("error", () => {});
       if (this.isDown()) {
@@ -103,11 +119,12 @@ export class FakeRouterOs {
       }
       this.clients.add(client);
       client.on("close", () => this.clients.delete(client));
-      client.on("authentication", (ctx) =>
-        ctx.method === "password" && ctx.password === this.password
+      client.on("authentication", (ctx) => {
+        if (ctx.method === "password") this.authAttempts += 1;
+        return ctx.method === "password" && ctx.password === this.password
           ? ctx.accept()
-          : ctx.reject(["password"]),
-      );
+          : ctx.reject(["password"]);
+      });
       client.on("ready", () => {
         client.on("session", (acceptSession) => {
           const session = acceptSession();

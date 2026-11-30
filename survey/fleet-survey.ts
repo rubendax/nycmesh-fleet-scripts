@@ -48,6 +48,7 @@ import { formatStamp } from "../lib/files.ts";
 import { partialReasons, surveyRunPrefix } from "../lib/inventory.ts";
 import { fetchLiveLsdb } from "../lib/lsdb.ts";
 import { buildTopology } from "../lib/ospf.ts";
+import { knownHosts } from "../lib/routeros/known-hosts.ts";
 import {
   fileSafe,
   looksLikeCommandError,
@@ -498,6 +499,10 @@ const HELP = [
   "  --retry RUN_DIR    finish an earlier run in place: re-survey what failed (or",
   "                     whose export failed) and anything it never reached, with",
   "                     that run's options. --workers may be changed.",
+  "  --accept-new-host-key 10.69.5.27,…",
+  "                     a device whose SSH host key changed is refused (and never sees",
+  "                     the password) until you find out why (replaced? reset?) and",
+  "                     accept its new key here, by address",
 ].join("\n");
 
 async function main(): Promise<void> {
@@ -515,12 +520,21 @@ async function main(): Promise<void> {
       "targets-only": { type: "boolean", default: false },
       out: { type: "string" },
       retry: { type: "string" },
+      "accept-new-host-key": { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     },
   });
   if (args.help) {
     console.log(HELP);
     return;
+  }
+  const acceptKeys = (args["accept-new-host-key"] ?? "")
+    .split(",")
+    .map((h) => h.trim())
+    .filter(Boolean);
+  if (acceptKeys.length > 0) {
+    knownHosts().acceptNewKeys(acceptKeys);
+    console.log(`Will accept a new host key from: ${acceptKeys.join(", ")} (${knownHosts().file})`);
   }
 
   const parseNns = (value?: string) =>
@@ -767,6 +781,15 @@ async function main(): Promise<void> {
   writeFileSync(path.join(outDir, "summary.md"), summary);
   log(`\n${summary}\nWrote ${outDir}`);
   if (scopeNote) log(scopeNote);
+  const changedKeys = unique.filter((r) => /host key for .* changed/.test(r.error ?? ""));
+  if (changedKeys.length > 0) {
+    log(
+      `\nHOST KEY CHANGED on ${changedKeys.length} device${changedKeys.length === 1 ? "" : "s"}, not logged in to: ${changedKeys.map((r) => `NN ${r.nn ?? "?"} ${r.host}`).join(", ")}.`,
+    );
+    log(
+      "Something else may be answering at those addresses. Find out why each changed (replaced? reset?) before accepting it with --accept-new-host-key.",
+    );
+  }
   const remaining = unique.filter((r) => needsRetry(r, options.exports)).length;
   if (remaining > 0) {
     log(`${remaining} devices failed. Try them again with: pnpm survey:fleet --retry ${outDir}`);

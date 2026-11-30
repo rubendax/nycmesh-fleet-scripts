@@ -145,7 +145,13 @@ export function findIssues(
 
   for (const a of audits) {
     if (!a.ok) {
-      add(a, "review", `couldn't audit: ${a.error ?? "unknown error"}`);
+      // A changed SSH host key: the device was replaced or reset, or something else answers there.
+      const keyChanged = /host key for .* changed/.test(a.error ?? "");
+      add(
+        a,
+        keyChanged ? "critical" : "review",
+        `${keyChanged ? "SSH host key changed, not logged in" : "couldn't audit"}: ${a.error ?? "unknown error"}`,
+      );
       continue;
     }
     for (const user of a.users) {

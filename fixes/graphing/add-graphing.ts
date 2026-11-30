@@ -334,7 +334,7 @@ export async function fixDevice(
     }
     return result;
   } catch (error) {
-    result.outcome = failureOutcome(connected);
+    result.outcome = failureOutcome(connected, error);
     result.detail = error instanceof Error ? error.message : String(error);
     return result;
   } finally {

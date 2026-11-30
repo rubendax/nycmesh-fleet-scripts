@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { FakeRouterOs } from "../lib/routeros/fake-routeros.ts";
+import { FakeRouterOs, newTestHostKey } from "../lib/routeros/fake-routeros.ts";
 import { parseOspfFull, parseUptime } from "../lib/routeros/parse.ts";
 import {
   type Snapshot,
@@ -765,6 +765,60 @@ describe("runWaves", () => {
     expect(result.devices[0].state).toBe("failed");
     expect(result.devices[0].address).toBeUndefined();
     expect(impostor.fake.reboots).toBe(0);
+  });
+
+  it("won't follow it to a new address that presents a different host key, nor send it the login", async () => {
+    // The AP reports nycmesh-2-omni at 10.101.0.2, and what answers there even has its name,
+    // but not its host key: it never gets the password.
+    await finder(9, () => [neighborLine("nycmesh-2-omni", "10.101.0.2")]);
+    const impostor = new FakeRouterOs({ identity: "nycmesh-2-omni", hostKey: newTestHostKey() });
+    await impostor.listen();
+    fakes.push(impostor);
+    const target = await device(2, 1, (f) => {
+      f.neighbors = [neighborLine("nycmesh-9-omni", "10.69.0.9")];
+      f.addresses = dhcpLease(f, "10.69.0.2", "10.101.0.2");
+      f.stayDown = true;
+    });
+    const opts = options({
+      rebootTimeoutSec: 1.5,
+      movedLookupAfterSec: 0.2,
+      movedLookupEverySec: 0.2,
+    });
+    const real = opts.connectTo as NonNullable<WaveOptions["connectTo"]>;
+    const result = await runWaves([target.planned], login, {
+      ...opts,
+      connectTo: (host) =>
+        host === "10.101.0.2" ? { host: "127.0.0.1", port: impostor.port } : real(host),
+    });
+    expect(result.devices[0].state).toBe("failed");
+    expect(result.devices[0].address).toBeUndefined();
+    expect(impostor.authAttempts).toBe(0);
+    expect(impostor.commands).toEqual([]);
+  });
+
+  it("fails a device that comes back with a different host key, straight away", async () => {
+    const target = await device(2, 1);
+    const opts = options({ rebootTimeoutSec: 30 });
+    const real = opts.connectTo as NonNullable<WaveOptions["connectTo"]>;
+    // Made after options(), whose address map would otherwise point 10.69.0.2 at it.
+    const swapped = new FakeRouterOs({ identity: "nycmesh-2-omni", hostKey: newTestHostKey() });
+    await swapped.listen();
+    fakes.push(swapped);
+    const started = Date.now();
+    const result = await runWaves([target.planned], login, {
+      ...opts,
+      // Before the reboot it's the real device; after, something with another key answers.
+      connectTo: (host) =>
+        target.fake.reboots > 0 && host === "10.69.0.2"
+          ? { host: "127.0.0.1", port: swapped.port }
+          : real(host),
+    });
+    expect(result.devices[0].state).toBe("failed");
+    expect(result.devices[0].problems[0]).toMatch(
+      /after the reboot, SSH connection to .* refused: host key for .* changed/,
+    );
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(swapped.authAttempts).toBe(0);
   });
 
   it("doesn't mistake another device at its old address for it", async () => {

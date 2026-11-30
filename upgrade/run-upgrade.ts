@@ -84,6 +84,7 @@ import { parseArgs } from "node:util";
 import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
 import { formatStamp, writeFileAtomic } from "../lib/files.ts";
 import { onCtrlC } from "../lib/routeros/cli.ts";
+import { HostKeyError } from "../lib/routeros/known-hosts.ts";
 import {
   type OspfNeighbor,
   looksLikeCommandError,
@@ -397,9 +398,20 @@ export interface RunnerOptions {
   connectTo?: (host: string) => { host: string; port: number };
 }
 
-function openFor(host: string, login: SshLogin, options: RunnerOptions): Promise<UpgradeSession> {
+/**
+ * A session to `host`. `keyOf`: the plan address whose recorded host key the
+ * device must present, when `host` is where a (DHCP) device moved to; so a
+ * device that only claims to be it, in a neighbour table, never gets the login.
+ */
+function openFor(
+  host: string,
+  login: SshLogin,
+  options: RunnerOptions,
+  keyOf: string = host,
+): Promise<UpgradeSession> {
   const target = options.connectTo?.(host) ?? { host, port: 22 };
-  return openUpgradeSession(target.host, login, options.connectTimeoutSec, target.port);
+  const keyHost = options.connectTo?.(keyOf).host ?? keyOf;
+  return openUpgradeSession(target.host, login, options.connectTimeoutSec, target.port, keyHost);
 }
 
 const sleep = (sec: number) => new Promise((resolve) => setTimeout(resolve, sec * 1000));
@@ -450,10 +462,11 @@ async function pingInternet(
   host: string,
   login: SshLogin,
   options: RunnerOptions,
+  keyOf: string = host,
 ): Promise<{ ok: boolean; detail: string }> {
   let detail = "";
   try {
-    const session = await openFor(host, login, options);
+    const session = await openFor(host, login, options, keyOf);
     try {
       for (const key of ["pingCloudflare", "pingGoogle"] as const) {
         const target = key === "pingCloudflare" ? "1.1.1.1" : "8.8.8.8";
@@ -533,15 +546,16 @@ async function lookUpMoved(
   return [...found];
 }
 
-/** Whether `address` answers as `identity`. */
+/** Whether `address` answers as `identity`, with the host key recorded for `planHost`. */
 async function answersAs(
   address: string,
   identity: string,
+  planHost: string,
   login: SshLogin,
   options: RunnerOptions,
 ): Promise<boolean> {
   try {
-    const session = await openFor(address, login, options);
+    const session = await openFor(address, login, options, planHost);
     try {
       return parseKeyValuePrint(await session.run("identity", PRINT_TIMEOUT_SEC)).name === identity;
     } finally {
@@ -563,21 +577,22 @@ async function findElsewhere(
 ): Promise<string | null> {
   if (!device.identity) return null;
   const known = options.knownMoves?.get(device.host);
-  if (known && (await answersAs(known, device.identity, login, options))) return known;
+  if (known && (await answersAs(known, device.identity, device.host, login, options))) return known;
   if (!device.via) return null;
   const seen = await lookUpMoved(device.identity, device.host, [device.via], login, options);
-  return firstAnswering(seen, device.identity, login, options);
+  return firstAnswering(seen, device.identity, device.host, login, options);
 }
 
 /** The first of `candidates` that answers as `identity`, or null. */
 async function firstAnswering(
   candidates: string[],
   identity: string,
+  planHost: string,
   login: SshLogin,
   options: RunnerOptions,
 ): Promise<string | null> {
   for (const address of candidates) {
-    if (await answersAs(address, identity, login, options)) return address;
+    if (await answersAs(address, identity, planHost, login, options)) return address;
   }
   return null;
 }
@@ -637,12 +652,14 @@ export async function preflight(
     try {
       session = await openFor(device.host, login, options);
     } catch (error) {
+      // A refused host key isn't a device that moved: don't go looking.
+      if (error instanceof HostKeyError) throw error;
       // Perhaps it moved on an earlier reboot (DHCP): look where it was last seen.
       const moved = await findElsewhere(device, login, options);
       if (!moved) throw error;
       run.address = moved;
       run.warnings = [movedWarning(device.host, moved)];
-      session = await openFor(moved, login, options);
+      session = await openFor(moved, login, options, device.host);
     }
     const snap = await takeSnapshot(session);
     run.baseline = snap;
@@ -716,7 +733,12 @@ export async function preflight(
     run.notes.push(describeBaseline(snap, options.stableSec));
     run.internet = await Promise.all(
       internetPaths(device, run.address ?? device.host).map(async (where) => {
-        const result = await pingInternet(where.host, login, options);
+        const result = await pingInternet(
+          where.host,
+          login,
+          options,
+          where.from === "device" ? device.host : where.host,
+        );
         return { ...where, before: result.ok, beforeDetail: result.detail };
       }),
     );
@@ -744,7 +766,7 @@ export async function rebootAndVerify(
   options: RunnerOptions,
 ): Promise<void> {
   const baseline = run.baseline as Snapshot;
-  const open = () => openFor(run.address ?? run.host, login, options);
+  const open = () => openFor(run.address ?? run.host, login, options, run.host);
   let session: UpgradeSession | null = null;
   let lastError: unknown;
   for (let attempt = 0; attempt < 3 && !session; attempt++) {
@@ -781,6 +803,7 @@ export async function rebootAndVerify(
   // Not answering a while after the reboot: it may be back at another address
   // (DHCP), so ask the devices that see it.
   let nextLookup = rebootAt + (options.movedLookupAfterSec ?? 120) * 1000;
+  let keyRefused: HostKeyError | null = null;
   while (elapsed() < options.rebootTimeoutSec) {
     await sleep(options.pollSec);
     try {
@@ -799,13 +822,18 @@ export async function rebootAndVerify(
       } finally {
         session.close();
       }
-    } catch {
+    } catch (error) {
+      // It answers with a different host key than before the reboot: stop, a person looks.
+      if (error instanceof HostKeyError && error.kind === "changed") {
+        keyRefused = error;
+        break;
+      }
       stillUpOldUptime = false; // Unreachable: rebooting, not back yet, or moved.
       if (run.dhcp && run.finders?.length && Date.now() >= nextLookup) {
         nextLookup = Date.now() + (options.movedLookupEverySec ?? 60) * 1000;
         const current = run.address ?? run.host;
         const seen = await lookUpMoved(baseline.identity, current, run.finders, login, options);
-        const moved = await firstAnswering(seen, baseline.identity, login, options);
+        const moved = await firstAnswering(seen, baseline.identity, run.host, login, options);
         if (moved) {
           run.address = moved;
           run.notes.push(`came back at ${moved}, not ${current}`);
@@ -817,9 +845,11 @@ export async function rebootAndVerify(
   if (!snap) {
     run.state = "failed";
     run.problems.push(
-      stillUpOldUptime
-        ? `didn't reboot: still up on the old boot after ${options.rebootTimeoutSec}s`
-        : `didn't come back within ${options.rebootTimeoutSec}s`,
+      keyRefused
+        ? `after the reboot, ${keyRefused.message}`
+        : stillUpOldUptime
+          ? `didn't reboot: still up on the old boot after ${options.rebootTimeoutSec}s`
+          : `didn't come back within ${options.rebootTimeoutSec}s`,
     );
     return;
   }
@@ -864,7 +894,12 @@ export async function rebootAndVerify(
       await Promise.all(
         failing.map(async (check) => {
           if (check.from === "device") check.host = run.address ?? run.host; // it may have moved
-          const result = await pingInternet(check.host, login, options);
+          const result = await pingInternet(
+            check.host,
+            login,
+            options,
+            check.from === "device" ? run.host : check.host,
+          );
           check.after = result.ok;
           check.afterDetail = result.detail;
         }),

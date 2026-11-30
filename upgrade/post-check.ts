@@ -60,7 +60,8 @@ export interface CheckRow {
 }
 
 export async function checkDevice(
-  device: Pick<PlannedDevice, "nn" | "host" | "identity">,
+  /** keyOf: the plan address, when `host` is where the device moved to (its host key is checked against that). */
+  device: Pick<PlannedDevice, "nn" | "host" | "identity"> & { keyOf?: string },
   login: SshLogin,
   targetVersion: string,
   /** Tests only. */
@@ -80,7 +81,7 @@ export async function checkDevice(
   };
   let session: CheckSession | null = null;
   try {
-    session = await openCheckSession(device.host, login, 20, port);
+    session = await openCheckSession(device.host, login, 20, port, device.keyOf ?? device.host);
     const identity =
       parseKeyValuePrint(await session.run("identity", PRINT_TIMEOUT_SEC)).name ?? "";
     const resource = parseKeyValuePrint(await session.run("resource", PRINT_TIMEOUT_SEC));
@@ -174,7 +175,7 @@ async function main(): Promise<void> {
   // Devices the upgrade runner found at another (DHCP) address are checked there.
   const moves = loadKnownMoves(DEFAULT_FLEET_DATA);
   const devices = selectDevices(plan, selection).map((d) =>
-    moves.has(d.host) ? { ...d, host: moves.get(d.host) as string } : d,
+    moves.has(d.host) ? { ...d, host: moves.get(d.host) as string, keyOf: d.host } : d,
   );
   if (moves.size) console.log(`Moved addresses from earlier runs: ${moves.size}`);
 

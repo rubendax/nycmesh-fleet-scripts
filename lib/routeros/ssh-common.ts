@@ -3,10 +3,15 @@
  * staging, upgrade, check, audit, firewall, bridge-filter, graphing). Nothing
  * here decides *what* is sent: each of those modules has its own fixed command
  * list and checks it before calling exec() here.
+ *
+ * Every connection checks the device's host key against the ones the survey
+ * recorded (known-hosts.ts) before logging in: by default a device with no
+ * recorded key, or a different one, is refused and never sees the password.
  */
 
 import { Client, type ClientChannel, type SFTPWrapper } from "ssh2";
 
+import { type HostKeyCheck, hostVerifier } from "./known-hosts.ts";
 import { SSH_ALGORITHMS, type SshLogin } from "./readonly-ssh.ts";
 
 export interface Connection {
@@ -20,9 +25,12 @@ export function connect(
   login: SshLogin,
   connectTimeoutSec: number,
   port = 22,
+  /** Default: require the key the survey recorded for `host`. */
+  hostKey: HostKeyCheck = { policy: "require" },
 ): Promise<Connection> {
   return new Promise((resolve, reject) => {
     const client = new Client();
+    const verifier = hostVerifier(host, hostKey);
     let settled = false;
     let sftp: Promise<SFTPWrapper> | null = null;
 
@@ -44,7 +52,14 @@ export function connect(
     client.on("error", (err) => {
       if (!settled) {
         settled = true;
-        reject(new Error(`SSH connection to ${host} failed: ${err.message}`));
+        const refused = verifier.refused();
+        reject(
+          refused
+            ? Object.assign(refused, {
+                message: `SSH connection to ${host} refused: ${refused.message}`,
+              })
+            : new Error(`SSH connection to ${host} failed: ${err.message}`),
+        );
       }
     });
     // A device mid-reboot can drop the connection before the handshake finishes.
@@ -62,6 +77,7 @@ export function connect(
       password: login.password,
       readyTimeout: connectTimeoutSec * 1000,
       algorithms: SSH_ALGORITHMS,
+      hostVerifier: verifier.verify,
     });
   });
 }

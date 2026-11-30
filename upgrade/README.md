@@ -63,7 +63,9 @@ Every command below is one line, safe to copy and paste on its own. Run them fro
 ### 0. Before anything changes
 
 Survey the fleet, so the inventory is current. Run the full survey: the other tools use the newest full one,
-and ignore partial (`--nn`) runs.
+and ignore partial (`--nn`) runs. The survey also records each device's SSH host key in
+`data/known-hosts.json`; every later tool refuses a device whose key isn't recorded, or changed. Run the survey
+on the machine you'll run the upgrade from (see [SSH host keys](../README.md#ssh-host-keys)).
 
 ```bash
 pnpm survey:fleet
@@ -269,10 +271,15 @@ For each wave:
      router address isn't: omnis are often reachable at their 10.68 WDS address a minute or two before
      their 10.69 address, and the runner just waits for the 10.69 one. If a DHCP device isn't answering 2 minutes after the reboot, the runner asks the
      MikroTiks it noted in preflight (plus the plan's `via`) for it in their neighbour tables, about once
-     a minute. If one sees it at a new address and it answers there under its own name, the runner checks
-     it there. The result line reads `back after 200s at 10.101.148.57`.
+     a minute. If one sees it at a new address and it answers there under its own name *and its recorded host
+     key*, the runner checks it there. The result line reads `back after 200s at 10.101.148.57`.
+     Something at the new address with a different host key never gets the login: the device fails, and a
+     person looks. A device that comes back at its old address with a different key fails the same way.
    - A move is a warning at the end, not a failure: update meshdb/monitoring. Later runs and
      `pnpm check:fleet-upgrade` read the new address from this run's `results.json`.
+   The login itself is only sent to a device presenting the host key the survey recorded. A device with no
+   recorded key is `unreachable` with "run `pnpm survey:fleet` first"; one whose key changed fails (see
+   [SSH host keys](../README.md#ssh-host-keys)).
 4. **Settled:** waits for the **stable** part of the baseline to return (`--settle-timeout`, 600 s).
    Stable means up for at least `--stable-min` (60) minutes before the reboot:
    - those OSPF neighbours in Full;
@@ -358,6 +365,8 @@ simulate reboots, failed installs, devices that never come back, and slow OSPF.
 - whether `/system reboot` over SSH exec asks `[y/N]` (both cases are handled);
 - the RouterOS SFTP paths (the uploads have since worked);
 - that a staged `gps-6.49.23-arm.npk` installs with the main package (the runner warns if not);
+- the host-key check against real devices: the tests run it against the fake RouterOS over real SSH, and the
+  first survey on a machine records the keys;
 - free space on the 16 MB OmniTiks.
 
 The `--check` and dry runs will show all three before anything is rebooted.

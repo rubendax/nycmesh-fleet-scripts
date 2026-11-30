@@ -31,8 +31,10 @@ export async function openCheckSession(
   connectTimeoutSec: number,
   /** Tests only. */
   port = 22,
+  /** The address whose recorded host key it must present (a device that moved); default `host`. */
+  keyOf: string = host,
 ): Promise<CheckSession> {
-  const conn = await connect(host, login, connectTimeoutSec, port);
+  const conn = await connect(host, login, connectTimeoutSec, port, { policy: "require", keyOf });
   return {
     run: (key, timeoutSec) => {
       const command = CHECK_COMMANDS[key];

@@ -12,7 +12,8 @@ from `export`, not `print terse`, because `print terse` leaves values with space
   - a user named `ops`;
   - the exploit's log lines (`login failure for user -2`, `added by ssh:-2@`);
   - the known attacker IPs;
-  - RouterOS 7's Flagged status.
+  - RouterOS 7's Flagged status;
+  - a device whose SSH host key changed since the survey (not logged in to; something else may answer there).
 - **review:**
   - users other than `--known-users` (default: the SSH login user and `admin`);
   - scheduler entries and scripts that appear on `--rare-threshold` devices or fewer (default 3). Our own come
@@ -22,3 +23,5 @@ from `export`, not `print terse`, because `print terse` leaves values with space
 It exits with code 3 if anything is critical. The log is held in RAM, so audit **before** rebooting.
 
 Results go to `data/audit-<stamp>/`. The device list is the newest survey inventory (`--inventory` for another).
+The audit needs the survey's host keys: run `pnpm survey:fleet` on this machine first
+(see [SSH host keys](../README.md#ssh-host-keys)).

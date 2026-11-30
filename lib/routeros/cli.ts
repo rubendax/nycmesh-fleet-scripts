@@ -3,6 +3,8 @@
  * handling, and how a run that changes devices ends (exit code and summary).
  */
 
+import { HostKeyError } from "./known-hosts.ts";
+
 // ── Ctrl-C ────────────────────────────────────────────────────────────────
 
 /**
@@ -94,8 +96,16 @@ export function runExit(counts: RunCounts, resultsCsv: string): { code: 0 | 3; l
     : { code: 0, line: `Every device that answered is done.${also}` };
 }
 
-/** What a failure becomes: "unreachable" if the device never answered, else "error". */
-export const failureOutcome = (connected: boolean) => (connected ? "error" : "unreachable");
+/**
+ * What a failure becomes: "unreachable" if the device never answered, else
+ * "error". A host key that changed is an "error" too, though nothing logged
+ * in: something else may be answering at that address, so a person looks (and
+ * a run with --apply stops). A key never recorded stays "unreachable".
+ */
+export const failureOutcome = (connected: boolean, error?: unknown) =>
+  connected || (error instanceof HostKeyError && error.kind === "changed")
+    ? "error"
+    : "unreachable";
 
 // ── Stopping at the first failure ─────────────────────────────────────────
 

@@ -73,6 +73,10 @@ MESHDB_API_TOKEN=
 
 # Named canary / attended / excluded NNs for the planner (default: upgrade/planner.json).
 # FLEET_UPGRADE_PLANNER=
+
+# SSH host keys the survey recorded (default: data/known-hosts.json). Per person, like data/:
+# don't share one person's file with another.
+# FLEET_KNOWN_HOSTS=
 ```
 
 Run the tools from a machine on the mesh, from the repo root (every tool takes `--help`):
@@ -133,6 +137,33 @@ put into a command, and each module checks the exact string again before sending
 
 [`lib/routeros/ssh-common.ts`](lib/routeros/ssh-common.ts) is the shared connection code; it decides nothing
 about what is sent.
+
+## SSH host keys
+
+Every tool checks the device's SSH host key during the handshake, **before** the fleet password is sent. The
+keys are in `data/known-hosts.json` (git-ignored, per person; `FLEET_KNOWN_HOSTS` for another file), as
+address → SHA-256 fingerprint ([`lib/routeros/known-hosts.ts`](lib/routeros/known-hosts.ts)).
+
+- **The survey learns.** The first time it reaches a device, it records the key (trust on first use). It also
+  records keys while reading the LSDB from a router.
+- **Everything else requires.** The audit, stager, runner, checks and fixes only log in to a device that
+  presents the key the survey recorded.
+  - **No recorded key:** refused, and reported as unreachable with "run `pnpm survey:fleet` first". Survey
+    before using a new machine, or after adding `FLEET_KNOWN_HOSTS` from somewhere else.
+  - **A different key:** refused, and reported as an `error` (so a run with `--apply` stops). Nothing was sent
+    to it. This is what a replaced or reset device looks like, and also what something else answering at that
+    address looks like.
+- **A device at a new address** (DHCP, after a reboot) must present the key recorded for its plan address, not
+  whatever answers at the new one.
+- **If the key changed for a good reason** (the device was replaced or reset), find out why first, then accept
+  the new key for that address:
+
+  ```bash
+  pnpm survey:fleet --nn 227 --accept-new-host-key 10.69.2.27
+  ```
+
+  That records the new key and keeps the old fingerprint under `previous` in the file. Deleting the file, or
+  copying someone else's over it, skips this check: don't use that to get past a warning.
 
 ## Not in git
 
