@@ -1,0 +1,339 @@
+# Fleet upgrade
+
+Tools for upgrading the fleet's MikroTiks to a fixed RouterOS version. They were built for the September 2026
+vulnerabilities and reused for CVE-2026-84411. Run them from a machine on the mesh (we use one at NN2481), from
+the repo root, with `.env` present (see the [top-level README](../README.md)).
+
+## Versions: edit `versions.json` for a new advisory
+
+Which versions count as fixed, and what v6 devices get, are in [`versions.json`](versions.json). The planner,
+stager, runner, after-upgrade check and `fleet-survey/vuln_report.py` all read it (`--versions FILE` or
+`FLEET_UPGRADE_VERSIONS=FILE` to use another one).
+
+- `v6.fixed`: anything below it is upgraded to `v6.target`.
+- `v7.fixed`: the lowest fixed version on each release line (`"7.23": "7.23.8"`). A line that isn't listed is
+  vulnerable, unless it's at or above `v7.allFixedFrom`. Pre-releases always count as vulnerable.
+- With several advisories open, take the highest fixed version per line across all of them.
+- The plan records the versions it was made with (`options.versions` in the plan JSON), and the stager and
+  runner use those, so editing `versions.json` mid-round doesn't change a plan already made. Re-plan to pick
+  up a change. Plans from before `versions.json` are refused.
+- For a new v6 target, put its `.npk` files (and SHA256SUMS) in `routeros-binaries/`.
+- `fleet-upgrade/versions.ts` has the rules and `versions.test.ts` the tests. The tests use a fixed policy
+  (`test-versions.ts`), so they don't change when `versions.json` does.
+
+| Tool | Command | Changes devices? |
+|---|---|---|
+| Wave planner | `pnpm plan:fleet-upgrade` | no: connects to nothing |
+| Audit | `pnpm audit:fleet` | no: print commands only |
+| Stager | `pnpm stage:fleet-upgrade` | only with `--upload` / `--unstage`: adds or removes one `.npk` file |
+| Runner | `pnpm upgrade:fleet` | only with `--reboot`: reboots devices |
+| After-upgrade check | `pnpm check:fleet-upgrade` | no: prints, and a ping from the device |
+
+Every tool writes its results to `data/` (git-ignored, because the files list devices and configs; `FLEET_DATA_DIR` overrides it). Survey runs made with `--include-core` go to `core-<stamp>/`, so the planner never picks them as the newest inventory.
+
+## Runbook
+
+Every command below is one line, safe to copy and paste on its own. Run them from the repo root.
+
+### 0. Before anything changes
+
+Survey the fleet, so the inventory is current. Run the full survey: the other tools use the newest inventory,
+so a partial one (`--nn`) would quietly become "the fleet".
+
+```bash
+pnpm survey:fleet
+```
+
+Audit for signs of compromise. Do this before any reboot: device logs are held in RAM and lost on reboot.
+
+```bash
+pnpm audit:fleet
+```
+
+Plan the waves with the chosen canaries (see the plan for why these):
+
+```bash
+pnpm plan:fleet-upgrade --canaries-per-board 0 --canary-nn 116,139,146,308,369,153,309,274,243,7119,7784,306,440,158,1006,2827,4126,7325,7535 --attended-nn 2282
+```
+
+Read `data/<newest survey>/upgrade-plan-*.md`, especially its warnings. The only expected warning is
+that NN2827's main router stays in the automatic waves.
+
+### 1. Stage the package
+
+Check only (changes nothing):
+
+```bash
+pnpm stage:fleet-upgrade --phase canary,automatic,attended
+```
+
+Upload. This can happen any time before the nights: a staged device installs the upgrade on its next reboot,
+whatever causes it, and that's accepted.
+
+```bash
+pnpm stage:fleet-upgrade --phase canary,automatic,attended --upload
+```
+
+### 2. Dry run of the reboots (changes nothing; saves each config)
+
+```bash
+pnpm upgrade:fleet --phase canary
+```
+
+### 3. Canary night (between 03:00 and 06:00), then a day or two of watching
+
+```bash
+pnpm upgrade:fleet --phase canary --reboot
+```
+
+### 4. The main night
+
+```bash
+pnpm upgrade:fleet --phase automatic --reboot
+```
+
+Then the attended devices. This asks before each one:
+
+```bash
+pnpm upgrade:fleet --phase attended --reboot
+```
+
+### 5. Afterwards
+
+Check that every upgraded device has a default route and reaches the internet (version, OSPF default route,
+3 pings to 1.1.1.1 or 8.8.8.8 from the device):
+
+```bash
+pnpm check:fleet-upgrade --phase canary,automatic,attended
+```
+
+Each device is `ok`, `old` or `FAIL`:
+- `ok`: upgraded, with internet.
+- `old`: not upgraded yet, but with internet. The runner skipped it, e.g. because it isn't staged. It's listed
+  at the end so you can stage it, but it isn't a failure.
+- `FAIL`: unreachable, the wrong device, no default route, or no internet. Only `FAIL` sets exit code 3.
+
+```bash
+pnpm audit:fleet
+```
+
+```bash
+pnpm survey:fleet
+```
+
+Then plan again (step 0's plan command): everything left is the manual list.
+
+If the runner stops, it says why. Look at the device, then run the same command again. Devices that are
+already upgraded are skipped, so it carries on from where it stopped.
+
+## Wave planner
+
+| What | Command |
+|---|---|
+| The plan with the chosen canaries (and NN2282's hub attended) | `pnpm plan:fleet-upgrade --canaries-per-board 0 --canary-nn 116,139,146,308,369,153,309,274,243,7119,7784,306,440,158,1006,2827,4126,7325,7535 --attended-nn 2282` |
+| Automatic canaries (2 leaf devices per board) | `pnpm plan:fleet-upgrade` |
+| Bigger waves, fewer of them | `pnpm plan:fleet-upgrade --max-wave-size 75 --waves-per-night 12` |
+| Without MeshDB (every node counts as 1 install) | `pnpm plan:fleet-upgrade --no-meshdb` |
+| All options | `pnpm plan:fleet-upgrade --help` |
+
+- **Inputs:** the survey inventory, the live OSPF LSDB, MeshDB active installs, and UISP, so nodes without a
+  router count under their AP's node.
+- **Who needs it:** v6 below `v6.fixed` gets `v6.target` (from `versions.json`). Vulnerable v7 (or a release
+  candidate) goes on the **manual** list. So do devices the survey didn't reach and devices it can't place in OSPF.
+- **Outage:** the nodes that lose every route to an exit while a device reboots, and the routers the runner
+  (`--mgmt-nn`, default 2481) can no longer reach. A bridged radio is modelled as the router it was seen from
+  going down, which is a safe overestimate.
+- **Order:** downstream before upstream: a device goes after every device inside its outage, and a radio goes
+  before its router.
+- **Waves:** devices share a wave only if their outages don't overlap and they aren't each other's backup.
+  Waves are capped by device count and by installs at risk.
+- **Phases:** canary (leaf devices per board, plus `--canary-nn`), automatic, attended (outages above
+  `--attended-above` installs, or on the runner's path; one per wave), and manual.
+- **Named attended** (`--attended-nn`): those NNs' devices are always attended, one per wave, whatever their
+  outage (e.g. hubs with backup paths, which the outage model rates as low-risk).
+- **Named canaries** (`--canary-nn`) must be leaf devices: nothing waits on them, and they wait on nothing.
+  The planner warns about any named NN that doesn't end up with a canary, for example because it's v7, already
+  fixed, or has more than `--attended-above` installs.
+
+## Audit
+
+`pnpm audit:fleet` audits every device in the survey inventory, including ones that are already fixed. To
+audit only some, add `--nn` (e.g. `pnpm audit:fleet --nn 227,1934`). Scheduler entries and scripts are read
+from `export`, not `print terse`, because `print terse` leaves values with spaces unquoted.
+
+- **critical:**
+  - a user named `ops`;
+  - the exploit's log lines (`login failure for user -2`, `added by ssh:-2@`);
+  - the known attacker IPs;
+  - RouterOS 7's Flagged status.
+- **review:**
+  - users other than `--known-users` (default: the SSH login user and `admin`);
+  - scheduler entries and scripts that appear on `--rare-threshold` devices or fewer (default 3). Our own come
+    from templates and are common; an attacker's aren't.
+- **info:** services open to any address, and the bandwidth-test server.
+
+It exits with code 3 if anything is critical. The log is held in RAM, so audit **before** rebooting.
+
+## Stager
+
+| What | Command |
+|---|---|
+| Show the local packages' SHA-256 | `pnpm stage:fleet-upgrade --print-checksums` |
+| Check only (the default; changes nothing) | `pnpm stage:fleet-upgrade --phase canary` |
+| Upload and verify | `pnpm stage:fleet-upgrade --phase canary --upload` |
+| Remove our package again | `pnpm stage:fleet-upgrade --nn 227 --unstage` |
+| Remove ours and older `routeros-<arch>-<version>.npk` uploads | `pnpm stage:fleet-upgrade --nn 369 --unstage --remove-stale` |
+| Upload to one device with extra packages, letting them go | `pnpm stage:fleet-upgrade --host 10.69.73.25 --upload --allow-extra-packages` |
+| Stage `gps` on the Cubes that need the upgrade (alongside the main package) | `pnpm stage:fleet-upgrade --host 10.97.105.249,10.97.105.229,10.97.105.195,10.69.2.45,10.96.250.184 --upload` |
+| All options | `pnpm stage:fleet-upgrade --help` |
+
+- **Packages:** they come from `routeros-binaries/` (`.npk` files are git-ignored). They must match
+  `routeros-binaries/SHA256SUMS`, which was checked against download.mikrotik.com on 2026-11-06.
+  `gps-6.49.23-arm.npk` comes from MikroTik's `all_packages-arm-6.49.23.zip` (downloaded 2026-11-07).
+- **Checks per device:**
+  - the identity matches the plan, and the device still needs the upgrade;
+  - there's a package for its architecture;
+  - extra packages (ones the combined package doesn't include): if `routeros-binaries/` has the matching
+    `<name>-6.49.23-<arch>.npk`, it's staged alongside so the device keeps the package. That's how the
+    Cubes keep `gps`: their GPS receivers work. Any other extra package, such as `tr069-client`, would be
+    left on the old version and most likely disabled, so it blocks the device unless
+    `--allow-extra-packages`;
+  - no other `.npk` is waiting to install;
+  - there's enough space: free-hdd-space, or free RAM if the root is a RAM disk (`flash/` exists).
+    Most OmniTiks and SXTs have a `flash/` directory, so the package sits in RAM until the reboot.
+- **Upload:** the packages go to the root directory, separate ones (gps) first and the main package last.
+  Each one's size is checked, and it's read back for a SHA-256 comparison. If anything fails, everything
+  this run uploaded to that device is deleted; files staged before are left.
+- **Running it again** skips what's already staged (checked by name and size; `--readback` also re-reads
+  those, which is slow over the mesh). On a device where only `gps` is missing, only `gps` is uploaded.
+- `*.auto.npk` names can't be used: RouterOS would install and reboot as soon as one was uploaded.
+- **RAM headroom and `low-memory.reboot`:** about 750 devices run the `low-memory.reboot` script, which reboots
+  a device between 02:00 and 03:00 when free memory is below 32 MiB. A reboot installs a staged package. So on
+  RAM-disk devices, the stager only uploads if at least 32 MiB will still be free afterwards
+  (`--ram-headroom-mib`). A device that drifts below that by 02:00 upgrades itself in that hour. That's
+  accepted, the same as any other unplanned reboot.
+- **`--remove-stale`** (with `--unstage`) also deletes older `routeros-<arch>-<version>.npk` uploads left by
+  earlier manual upgrades. Anything else, such as v7's `routeros-7.20-arm.npk` naming or `wireless-*.npk`, is
+  left for a person to deal with.
+
+### Staging from a survey, RouterOS 7 included
+
+Without a plan, `--from-survey <run dir>` takes every device that survey reached that is still on a
+vulnerable version (`--all-vulnerable`, or narrow with `--nn` / `--host`). v7 devices are staged only
+with `--target-v7` (e.g. 7.24.6). On RouterOS 7, wireless, wifi-qcom and every other enabled package
+is separate from `routeros-7.x-<arch>.npk`. Each one has to be in `routeros-binaries/` at the target
+version, or the device is blocked: `--allow-extra-packages` doesn't apply to v7, because a device left
+without its radio package loses its links. A device on a version at or above the target (e.g. a 7.26
+beta) is blocked too, because RouterOS doesn't install an older package on reboot.
+`--stop-on-error` with `--workers 1` goes one device at a time and stops at the first connection or
+upload error. Blocked devices are left untouched and don't stop the run.
+
+## Runner
+
+| What | Command |
+|---|---|
+| Dry run (preflight and baselines only) | `pnpm upgrade:fleet --phase canary` |
+| Reboot the canaries | `pnpm upgrade:fleet --phase canary --reboot` |
+| Start early, wait for the window, keep the Mac awake | `caffeinate -i pnpm upgrade:fleet --phase canary --reboot --wait-for-window` |
+| One wave, asking first | `pnpm upgrade:fleet --wave 12 --reboot --confirm` |
+| All options | `pnpm upgrade:fleet --help` |
+
+For each wave:
+
+1. **Preflight:** checks identity, that the device still needs the upgrade, that exactly our package is
+   staged at the right size (plus the matching separate packages, such as `gps`, for the extra packages it
+   has enabled), and that no other package is. Saves the config export (`--binary-backup`
+   also saves a binary backup, which uses flash) and records a baseline: OSPF neighbours in Full (with
+   how long each adjacency has been up), running interfaces, and wireless registrations (MAC, uptime,
+   WDS or not, mesh radio or client). The preflight line shows how much of it counts as stable, e.g.
+   `baseline: OSPF 3/4 stable, wireless peers 2/5 stable (2 clients ignored)`.
+   It also notes the MikroTiks the device sees in its neighbour table (its AP, the node's router), to ask
+   later if it comes back at a different address.
+   - A device that fails preflight is left out of the wave.
+   - If more than `--max-preflight-failed` (20%) of a wave fails, the run stops.
+2. **Reboot:** every device that passed is rebooted at once. A `[y/N]` prompt is answered.
+3. **Back:** waits for the uptime to restart and the version to read 6.49.23 (`--reboot-timeout`, 900 s).
+   A device that can't be reached to send the reboot (3 tries) is `not-rebooted`: still on its old version,
+   not a failure, and the next run picks it up.
+   - **Moved address:** a device whose management IP comes from DHCP can come back somewhere else. An
+     SXT bridges a member's router and the hub, and takes a lease from whichever answers first (NN536 and
+     NN769, 2026-11-08). Only a DHCP address (dynamic in `/ip address`) is looked for elsewhere. A static
+     router address isn't: omnis are often reachable at their 10.68 WDS address a minute or two before
+     their 10.69 address, and the runner just waits for the 10.69 one. If a DHCP device isn't answering 2 minutes after the reboot, the runner asks the
+     MikroTiks it noted in preflight (plus the plan's `via`) for it in their neighbour tables, about once
+     a minute. If one sees it at a new address and it answers there under its own name, the runner checks
+     it there. The result line reads `back after 200s at 10.101.148.57`.
+   - A move is a warning at the end, not a failure: update meshdb/monitoring. Later runs and
+     `pnpm check:fleet-upgrade` read the new address from this run's `results.json`.
+4. **Settled:** waits for the **stable** part of the baseline to return (`--settle-timeout`, 600 s).
+   Stable means up for at least `--stable-min` (60) minutes before the reboot:
+   - those OSPF neighbours in Full;
+   - the same non-wireless interfaces running;
+   - at least 80% of those wireless peers, matched by MAC (`--wireless-ratio`).
+
+   Left out, because at night they fail healthy devices (the canary run, 2026-11-07):
+   - wireless clients that aren't mesh radios: members' phones, laptops and gadgets. A mesh radio sends a
+     radio name, or its link is to an AP or station-bridge. NN443's wave-3 "failure" (2026-11-08) was an
+     iPhone and a Nest that hadn't reconnected yet;
+   - WDS registrations, which are checked through their OSPF adjacency instead. NN146's WDS link to NN163
+     took about 6 minutes to come back;
+   - whether wireless interfaces count as running: an AP only does while a client is connected (NN274's
+     community Wi-Fi and NN7535's home 5 GHz network).
+5. **Internet:** the most important check, whether the member still has internet.
+   - **In preflight:** pings 1.1.1.1 (falling back to 8.8.8.8) from the device. For a bridged device (a
+     member SXT), it also pings from the node's router it serves, because the member's traffic goes through
+     that router, not the SXT's own address.
+   - **After settling:** every path that worked before must work again within `--internet-timeout`
+     (180 s), or the device fails and the run stops.
+   - A path that already had no internet before the reboot is noted, not required.
+   - The preflight and result lines show it, e.g. `internet before: device ok (1.1.1.1 3/3 4ms), node router 10.69.5.36 ok (…)`.
+   - A dry run pings too, so it previews this check.
+6. **Kept packages:** checks that the packages staged alongside (`gps`) came back enabled on 6.49.23. If
+   not, that's a warning at the end, not a failure.
+7. **Stop on failure:** any device that fails stops the run after its wave.
+
+Other behaviour:
+
+- **Time window:** `--reboot` only starts a wave inside `--window` (default 03:00–06:00, after the low-memory.reboot hour) unless
+  `--ignore-window`. With `--wait-for-window`, a run started early waits for the window to open (before
+  the first wave only, and at most 12 hours). A later wave that would start after the window closes
+  stops the run as usual. `caffeinate -i` in front keeps a Mac from sleeping while it waits.
+- **Confirmation:** attended waves ask first; `--confirm` asks for every wave.
+- **Ctrl-C (the safe stop):** press once. If the wave is already rebooting, it is finished and checked,
+  then the run stops. If pressed during a wave's preflight, that wave isn't rebooted. (Under pnpm one press
+  arrives twice in the same millisecond, so a second SIGINT within 1.5 s counts as the same press; see
+  `interrupt.ts`.) Pressing again, later, quits
+  at once: devices already rebooted still upgrade, but nothing checks them, so run
+  `pnpm check:fleet-upgrade` afterwards.
+
+## Device access
+
+Each tool's commands are a fixed list in one small file, so you can check by reading it what it could
+possibly send:
+
+| File | What it can do |
+|---|---|
+| `audit-ssh.ts` | prints only |
+| `staging-ssh.ts` | prints; list, upload, read back or delete `routeros-<arch>-<version>.npk` or a separate `<name>-<version>-<arch>.npk` (never a bundled one such as `wireless-…`) |
+| `check-ssh.ts` | prints; `/ping` 1.1.1.1 and 8.8.8.8, 3 packets each |
+| `upgrade-ssh.ts` | prints (including `/ip neighbor print` on a device's neighbours), `/ping` 1.1.1.1 and 8.8.8.8 (3 packets each), `/export`, `/system backup save` (one fixed name), `/system reboot` |
+
+`ssh-common.ts` is the shared SSH plumbing.
+
+## Tests
+
+```bash
+pnpm exec vitest run mesh-network-tools/fleet-upgrade
+```
+
+These include end-to-end runs against `fake-routeros.ts`, a fake RouterOS over real SSH and SFTP that can
+simulate reboots, failed installs, devices that never come back, and slow OSPF.
+
+**Not yet tested on real hardware:**
+
+- whether `/system reboot` over SSH exec asks `[y/N]` (both cases are handled);
+- the RouterOS SFTP paths (the uploads have since worked);
+- that a staged `gps-6.49.23-arm.npk` installs with the main package (the runner warns if not);
+- free space on the 16 MB OmniTiks.
+
+The `--check` and dry runs will show all three before anything is rebooted.

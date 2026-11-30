@@ -1,0 +1,911 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { FakeRouterOs } from "./fake-routeros.ts";
+import {
+  type Snapshot,
+  type WaveOptions,
+  type WirelessPeer,
+  describeBaseline,
+  findersFor,
+  inWindow,
+  internetPaths,
+  loadKnownMoves,
+  lostPackages,
+  minutesUntilWindow,
+  missingFromBaseline,
+  parseNeighbors,
+  parseOspfFull,
+  parseRegistrations,
+  parseRunningStatic,
+  parseUptime,
+  runWaves,
+} from "./run_upgrade.ts";
+import type { LocalPackage } from "./stage_packages.ts";
+import { TEST_VERSIONS } from "./test-versions.ts";
+import { UPGRADE_COMMANDS } from "./upgrade-ssh.ts";
+import type { PlannedDevice } from "./wave_planner.ts";
+
+describe("parsing", () => {
+  it("reads uptimes", () => {
+    expect(parseUptime("7w19h54m51s")).toBe(7 * 604800 + 19 * 3600 + 54 * 60 + 51);
+    expect(parseUptime("3s")).toBe(3);
+    expect(parseUptime("2d03:04:05")).toBe(2 * 86400 + 3 * 3600 + 4 * 60 + 5);
+    expect(parseUptime("00:01:02")).toBe(62);
+    expect(parseUptime("")).toBeNull();
+    expect(parseUptime("soon")).toBeNull();
+  });
+
+  it("reads OSPF neighbours, interfaces and wireless peers", () => {
+    expect(
+      parseOspfFull(
+        ' 0 instance=default router-id=10.69.1.63 address=10.68.1.63 interface=wds state=Full adjacency=1m58s \n 1 instance=default router-id=10.69.0.9 state="Init"\n',
+      ),
+    ).toEqual([{ id: "10.69.1.63", adjacencySec: 118 }]);
+    // Wireless interfaces are left out: an AP is only "running" with a client connected.
+    expect(
+      parseRunningStatic(
+        " 0  R name=ether1 type=ether\n 1 DR name=wds1 type=wds\n 2     name=ether2 type=ether\n 3  R name=wlan2 type=wlan\n 4  R name=wlan60-1 type=w60g\n",
+      ),
+    ).toEqual(["ether1", "wlan60-1"]);
+    expect(
+      parseRegistrations(
+        ' 0 interface=wlan3 radio-name="nycmesh-163-omni" mac-address=4a:8f:5a:c3:34:64 ap=yes wds=yes uptime=1d2h\n 1 interface=wlan2 mac-address=62:94:3D:2C:E0:85 ap=no wds=no uptime=4m\n',
+      ),
+    ).toEqual([
+      {
+        mac: "4A:8F:5A:C3:34:64",
+        interface: "wlan3",
+        uptimeSec: 93600,
+        wds: true,
+        meshRadio: true,
+      },
+      {
+        mac: "62:94:3D:2C:E0:85",
+        interface: "wlan2",
+        uptimeSec: 240,
+        wds: false,
+        meshRadio: false,
+      },
+    ]);
+    expect(parseRegistrations("bad command name\n")).toBeNull();
+    // Real output from NN308 (RouterOS 6.49.18), `print stats terse`, two records, as wrapped.
+    const nn308 = [
+      ' 0 interface=wlan3 radio-name="nycmesh-5155-omn" mac-address=C6:AD:34:1E:61:4D ',
+      '   ap=yes wds=yes bridge=no rx-rate="43.3Mbps-20MHz/1S/SGI" ',
+      "   hw-frame-bytes=88241031,18702771 tx-frames-timed-out=0 uptime=10h31m41s ",
+      "   last-activity=980ms signal-strength=-56dBm@6Mbps signal-to-noise=37dB ",
+      "   strength-at-rates=-56dBm@6Mbps 430ms,-58dBm@9Mbps 3m21s920ms,-57dBm@12Mbps ",
+      "                  2m30s400ms,-58dBm@18Mbps 1m59s540ms,-55dBm@24Mbps 52s980ms,- ",
+      "                  3h46m17s870ms ",
+      '   tx-rate-set="OFDM:6-54 BW:1x-4x SGI:1x-4x HT:0-15 VHTMCS:SS1=0-9,SS2=0-9" ',
+      "",
+      ' 2 interface=wlan4 radio-name="nycmesh-369-omni" mac-address=08:55:31:65:05:8F ',
+      '   ap=yes wds=no bridge=yes rx-rate="260Mbps-80MHz/1S/SGI" ',
+      "   hw-frame-bytes=42931385,657105416 tx-frames-timed-out=0 uptime=15m16s ",
+      '   last-ip=10.69.3.69 802.1x-port-enabled=yes routeros-version="6.49.23" ',
+      "",
+    ].join("\n");
+    expect(parseRegistrations(nn308)).toEqual([
+      {
+        mac: "C6:AD:34:1E:61:4D",
+        interface: "wlan3",
+        uptimeSec: 37901,
+        wds: true,
+        meshRadio: true,
+      },
+      { mac: "08:55:31:65:05:8F", interface: "wlan4", uptimeSec: 916, wds: false, meshRadio: true },
+    ]);
+    expect(parseRegistrations("")).toEqual([]);
+  });
+
+  it("compares with the stable part of the baseline only", () => {
+    const hour = 3600;
+    const peer = (mac: string, uptimeSec: number, wds = false, meshRadio = true) => ({
+      mac,
+      interface: "wlan1",
+      uptimeSec,
+      wds,
+      meshRadio,
+    });
+    const base: Snapshot = {
+      identity: "x",
+      version: "6.49.18",
+      arch: "mipsbe",
+      uptimeSec: 1,
+      ospf: [
+        { id: "10.69.0.1", adjacencySec: 9 * hour },
+        { id: "10.69.0.2", adjacencySec: 30 * 24 * hour },
+        { id: "10.69.0.3", adjacencySec: 600 }, // flapping: not waited for
+      ],
+      running: ["ether1"],
+      registrations: [
+        ...["A1", "A2", "A3", "A4", "A5"].map((mac) => peer(mac, 5 * hour)),
+        peer("PHONE", 300, false, false), // came and went: not waited for
+        peer("WDS", 9 * hour, true), // WDS: its OSPF adjacency is what counts
+        peer("NEST", 21 * hour, false, false), // a member's gadget, connected for hours: not waited for
+      ],
+    };
+    const S = hour;
+    expect(missingFromBaseline(base, base, 0.8, S)).toEqual([]);
+    // Back after a reboot: everything young, the phone and WDS peer missing, one of five peers late.
+    const after: Snapshot = {
+      ...base,
+      ospf: [
+        { id: "10.69.0.1", adjacencySec: 30 },
+        { id: "10.69.0.2", adjacencySec: 30 },
+      ],
+      registrations: ["A1", "A2", "A3", "A4"].map((mac) => peer(mac, 20)),
+    };
+    expect(missingFromBaseline(base, after, 0.8, S)).toEqual([]);
+    expect(
+      missingFromBaseline(
+        base,
+        { ...after, ospf: [after.ospf[0]], running: [], registrations: [peer("A1", 20)] },
+        0.8,
+        S,
+      ),
+    ).toEqual([
+      "OSPF neighbours not Full: 10.69.0.2",
+      "interfaces not running: ether1",
+      "stable wireless peers back 1, want 4 of 5 (missing A2, A3, A4, A5)",
+    ]);
+    // No wireless menu (e.g. a 60 GHz radio): nothing to compare.
+    expect(
+      missingFromBaseline(
+        { ...base, registrations: null },
+        { ...after, registrations: null },
+        0.8,
+        S,
+      ),
+    ).toEqual([]);
+    expect(describeBaseline(base, S)).toBe(
+      "baseline: OSPF 2/3 stable, wireless peers 5/8 stable (2 clients ignored)",
+    );
+  });
+
+  it("tells mesh radios from members' phones and gadgets (NN443, 2026-11-08)", () => {
+    // Real records: an SXT station-bridging to nycmesh-5712-omni (as the AP sees it),
+    // a WDS omni, and NN443's two wlan2 clients (Apple, Nest) that failed wave 3.
+    const regs = parseRegistrations(
+      [
+        ' 3 interface=wlan1 radio-name="nycmesh-536-sxt" mac-address=18:FD:74:1C:73:0D ap=no wds=no bridge=yes uptime=30m51s',
+        ' 0 interface=wlan3 radio-name="nycmesh-536-omni" mac-address=DE:2C:6E:FD:4E:09 ap=yes wds=yes bridge=no uptime=59w4d',
+        " 2 interface=wlan2 mac-address=64:16:66:DD:86:5C ap=no wds=no bridge=no uptime=21h20m27s",
+        " 4 interface=wlan2 mac-address=60:30:D4:69:E5:12 ap=no wds=no bridge=no uptime=3h23m8s",
+      ].join("\n"),
+    );
+    expect(regs?.map((r) => [r.mac, r.meshRadio])).toEqual([
+      ["18:FD:74:1C:73:0D", true],
+      ["DE:2C:6E:FD:4E:09", true],
+      ["64:16:66:DD:86:5C", false],
+      ["60:30:D4:69:E5:12", false],
+    ]);
+    // NN443 after its reboot: OSPF all back, its mesh peer back, the two gadgets not yet.
+    const base: Snapshot = {
+      identity: "nycmesh-443-omni",
+      version: "6.49.18 (long-term)",
+      arch: "mipsbe",
+      uptimeSec: 19403654,
+      ospf: [{ id: "10.69.1.15", adjacencySec: 238026 }],
+      running: ["ether1"],
+      registrations: [
+        {
+          mac: "B8:69:F4:FB:79:8D",
+          interface: "wlan4",
+          uptimeSec: 238034,
+          wds: false,
+          meshRadio: true,
+        },
+        ...(regs ?? []).slice(2),
+      ],
+    };
+    const after: Snapshot = {
+      ...base,
+      uptimeSec: 644,
+      ospf: [{ id: "10.69.1.15", adjacencySec: 616 }],
+      registrations: [base.registrations?.[0] as WirelessPeer],
+    };
+    expect(missingFromBaseline(base, after, 0.8, 3600)).toEqual([]);
+  });
+
+  it("tests internet from the node's router for bridged devices only", () => {
+    expect(internetPaths({ kind: "router", via: null }, "10.69.5.36")).toEqual([
+      { from: "device", host: "10.69.5.36" },
+    ]);
+    expect(internetPaths({ kind: "neighbor", via: "10.69.5.36" }, "10.101.148.57")).toEqual([
+      { from: "device", host: "10.101.148.57" },
+      { from: "node router", host: "10.69.5.36" },
+    ]);
+  });
+
+  it("reads neighbour tables, RouterOS 6 and 7, and picks who to ask", () => {
+    // Real lines: v6 (nycmesh-5134-omni) leaves values with spaces unquoted; v7 has no index padding.
+    const v6 =
+      " 5 interface=wlan1,wlan address=10.101.3.183 address4=10.101.3.183 mac-address=D4:01:C3:60:02:A1 identity=nycmesh-769-sxt platform=MikroTik version=6.49.23 (stable) unpack=none age=38s uptime=30m32s software-id=GB4G-GXTY board=RBSXTsqG-5acD interface-name=bridge/wlan1 system-description=MikroTik RouterOS 6.49.23 (stable) RBSXTsqG-5acD system-caps=bridge,wlan-ap,router system-caps-enabled=bridge,wlan-ap,router \n";
+    const v7 =
+      "0 interface=wlan1,mesh address=10.101.148.57 address4=10.101.148.57 mac-address=18:FD:74:1C:73:0D identity=nycmesh-536-sxt platform=MikroTik version=6.49.23 (stable) unpack=none age=59s uptime=30m32s board=RBSXTsqG-5acD discovered-by=cdp,mndp\n";
+    const ubnt =
+      ' 1 interface=ether1,mesh address=10.101.3.134 address4=10.101.3.134 mac-address=1C:6A:1B:70:76:C1 identity="5134Lobby" platform="" version="" age=3s\n';
+    const ipv6Only =
+      " 2 interface=ether1 address=fe80::1 mac-address=00:00:00:00:00:01 identity=x platform=MikroTik\n";
+    expect(parseNeighbors(v6 + v7 + ubnt + ipv6Only)).toEqual([
+      { identity: "nycmesh-769-sxt", address: "10.101.3.183", platform: "MikroTik" },
+      { identity: "nycmesh-536-sxt", address: "10.101.148.57", platform: "MikroTik" },
+      { identity: "5134Lobby", address: "10.101.3.134", platform: "" },
+    ]);
+    expect(parseNeighbors("bad command name\n")).toEqual([]);
+
+    const seen = [
+      { identity: "nycmesh-5134-omni", address: "10.101.3.141", platform: "MikroTik" },
+      { identity: "nycmesh-769-omni", address: "10.69.7.69", platform: "MikroTik" },
+      { identity: "5134Lobby", address: "10.101.3.134", platform: "" }, // not a MikroTik: no login there
+      { identity: "itself", address: "10.96.192.117", platform: "MikroTik" },
+    ];
+    expect(findersFor("10.69.7.69", seen, "10.96.192.117")).toEqual(["10.69.7.69", "10.101.3.141"]);
+    expect(findersFor(null, [], "10.96.192.117")).toEqual([]);
+  });
+
+  it("checks the time window, across midnight too", () => {
+    const at = (h: number, m = 0) => new Date(2026, 10, 7, h, m);
+    expect(inWindow("02:00-05:00", at(2))).toBe(true);
+    expect(inWindow("02:00-05:00", at(4, 59))).toBe(true);
+    expect(inWindow("02:00-05:00", at(5))).toBe(false);
+    expect(inWindow("02:00-05:00", at(20))).toBe(false);
+    expect(inWindow("23:00-04:00", at(23, 30))).toBe(true);
+    expect(inWindow("23:00-04:00", at(3))).toBe(true);
+    expect(inWindow("23:00-04:00", at(12))).toBe(false);
+    expect(() => inWindow("2am", at(2))).toThrow(/--window/);
+  });
+});
+
+// ── Against fake RouterOS devices ─────────────────────────────────────────
+
+const PACKAGE_SIZE = 1000;
+const pkg: LocalPackage = {
+  name: "routeros-mipsbe-6.49.23.npk",
+  arch: "mipsbe",
+  version: "6.49.23",
+  path: "",
+  size: PACKAGE_SIZE,
+  sha256: "",
+};
+
+let fakes: FakeRouterOs[] = [];
+afterEach(() => {
+  for (const fake of fakes) fake.close();
+  fakes = [];
+});
+
+async function device(
+  nn: number,
+  wave: number,
+  setup: (fake: FakeRouterOs) => void = () => {},
+  phase: PlannedDevice["phase"] = "automatic",
+) {
+  const fake = new FakeRouterOs({ identity: `nycmesh-${nn}-omni` });
+  fake.files.set(`/${pkg.name}`, Buffer.alloc(PACKAGE_SIZE));
+  fake.rebootDownMs = 300;
+  setup(fake);
+  await fake.listen();
+  fakes.push(fake);
+  const planned = {
+    host: `10.69.0.${nn}`,
+    nn,
+    identity: `nycmesh-${nn}-omni`,
+    phase,
+    wave,
+    night: 1,
+  } as PlannedDevice;
+  return { fake, planned };
+}
+
+function options(overrides: Partial<WaveOptions> = {}): WaveOptions {
+  const ports = new Map(fakes.map((f) => [`10.69.0.${/(\d+)/.exec(f.identity)?.[1]}`, f.port]));
+  return {
+    reboot: true,
+    targetVersion: "6.49.23",
+    versions: TEST_VERSIONS,
+    packages: [pkg],
+    binaryBackup: false,
+    outDir: mkdtempSync(path.join(tmpdir(), "upgrade-")),
+    rebootTimeoutSec: 3,
+    settleTimeoutSec: 2,
+    internetTimeoutSec: 1,
+    pollSec: 0.1,
+    connectTimeoutSec: 2,
+    wirelessRatio: 0.8,
+    stableSec: 3600,
+    window: "00:00-23:59",
+    ignoreWindow: false,
+    confirmAll: false,
+    noConfirm: false,
+    maxPreflightFailed: 0.2,
+    workers: 4,
+    log: () => {},
+    connectTo: (host) => ({ host: "127.0.0.1", port: ports.get(host) as number }),
+    ...overrides,
+  };
+}
+const login = { username: "admin", password: "pw" };
+
+describe("runWaves", () => {
+  it("dry run: checks and saves configs, reboots nothing", async () => {
+    const a = await device(2, 1);
+    const opts = options({ reboot: false });
+    const result = await runWaves([a.planned], login, opts);
+    expect(result.stopReason).toBe("");
+    expect(result.devices[0]).toMatchObject({ state: "dry-run-ok" });
+    expect(a.fake.reboots).toBe(0);
+    expect(a.fake.commands).not.toContain(UPGRADE_COMMANDS.backup);
+    expect(readFileSync(path.join(opts.outDir, "2-10.69.0.2.rsc"), "utf8")).toMatch(/fake export/);
+  });
+
+  it("reboots wave by wave and checks each device", async () => {
+    const a = await device(2, 1);
+    const b = await device(3, 1, (f) => {
+      f.rebootPrompt = true; // RouterOS asking "Reboot, yes? [y/N]"
+      f.settleMs = 500; // OSPF and clients take a moment to come back
+    });
+    const c = await device(4, 2);
+    const opts = options({ binaryBackup: true });
+    const result = await runWaves([a.planned, b.planned, c.planned], login, opts);
+    expect(result.stopReason).toBe("");
+    expect(result.devices.map((d) => d.state)).toEqual(["upgraded", "upgraded", "upgraded"]);
+    for (const { fake } of [a, b, c]) {
+      expect(fake.version).toBe("6.49.23 (stable)");
+      expect(fake.reboots).toBe(1);
+      expect(fake.files.has(`/${pkg.name}`)).toBe(false);
+    }
+    expect(existsSync(path.join(opts.outDir, "3-10.69.0.3.backup"))).toBe(true);
+  });
+
+  it("stops after a wave with a failed device", async () => {
+    const a = await device(2, 1, (f) => {
+      f.failInstall = true;
+    });
+    const b = await device(3, 2);
+    const result = await runWaves([a.planned, b.planned], login, options());
+    expect(result.stoppedAt).toBe(1);
+    expect(result.devices[0].problems[0]).toMatch(/came back on 6\.49\.18/);
+    expect(b.fake.reboots).toBe(0);
+    expect(b.fake.commands).toEqual([]);
+  });
+
+  it("notices a device that never rebooted, or never came back", async () => {
+    const a = await device(2, 1, (f) => {
+      f.ignoreReboot = true;
+    });
+    const b = await device(3, 1, (f) => {
+      f.stayDown = true;
+    });
+    const result = await runWaves(
+      [a.planned, b.planned],
+      login,
+      options({ rebootTimeoutSec: 1.5 }),
+    );
+    const byNn = new Map(result.devices.map((d) => [d.nn, d]));
+    expect(byNn.get(2)?.problems[0]).toMatch(/didn't reboot/);
+    expect(byNn.get(3)?.problems[0]).toMatch(/didn't come back/);
+    expect(result.stoppedAt).toBe(1);
+  });
+
+  it("doesn't count a device it couldn't reach to reboot as a failure", async () => {
+    const a = await device(2, 1);
+    const b = await device(3, 2);
+    const opts = options();
+    const realConnect = opts.connectTo;
+    let preflightDone = false;
+    const result = await runWaves([a.planned, b.planned], login, {
+      ...opts,
+      // NN 2 answers preflight, then can't be reached for the reboot.
+      connectTo: (host) =>
+        host === "10.69.0.2" && preflightDone
+          ? { host: "127.0.0.1", port: 1 }
+          : (realConnect?.(host) as { host: string; port: number }),
+      log: (line) => {
+        if (/rebooting/.test(line)) preflightDone = true;
+      },
+    });
+    expect(result.devices.find((d) => d.nn === 2)).toMatchObject({ state: "not-rebooted" });
+    expect(result.devices.find((d) => d.nn === 2)?.notes.at(-1)).toMatch(
+      /couldn't connect to send the reboot \(3 tries\)/,
+    );
+    expect(a.fake.reboots).toBe(0);
+    // The run carried on to wave 2.
+    expect(result.stopReason).toBe("");
+    expect(b.fake.reboots).toBe(1);
+  });
+
+  it("fails a device that doesn't get back to its baseline", async () => {
+    const a = await device(2, 1, (f) => {
+      f.settleMs = 60_000;
+    });
+    const result = await runWaves([a.planned], login, options({ settleTimeoutSec: 0.5 }));
+    expect(result.devices[0].state).toBe("failed");
+    expect(result.devices[0].problems[0]).toMatch(
+      /not back to its baseline: OSPF neighbours not Full/,
+    );
+  });
+
+  it("leaves out devices that fail preflight, and stops when too many do", async () => {
+    const ok = await device(2, 1);
+    const unstaged = await device(3, 1, (f) => {
+      f.files.clear();
+    });
+    const extra = await device(4, 1, (f) => {
+      f.files.set("/routeros-mipsbe-6.49.19.npk", Buffer.alloc(5));
+    });
+    const already = await device(5, 1, (f) => {
+      f.version = "6.49.23 (stable)";
+    });
+    const tolerant = await runWaves(
+      [ok.planned, unstaged.planned, extra.planned, already.planned],
+      login,
+      options({ maxPreflightFailed: 0.5 }),
+    );
+    const states = Object.fromEntries(tolerant.devices.map((d) => [d.nn, d.state]));
+    expect(states).toEqual({
+      2: "upgraded",
+      3: "preflight-failed",
+      4: "preflight-failed",
+      5: "already-upgraded",
+    });
+    expect(tolerant.devices.find((d) => d.nn === 3)?.problems[0]).toMatch(/isn't staged/);
+    expect(tolerant.devices.find((d) => d.nn === 4)?.problems[0]).toMatch(/unexpected package/);
+    expect(unstaged.fake.reboots + extra.fake.reboots + already.fake.reboots).toBe(0);
+  });
+
+  it("stops before preflight when too much of a wave fails", async () => {
+    const a = await device(2, 1, (f) => {
+      f.files.clear();
+    });
+    const b = await device(3, 1);
+    const result = await runWaves([a.planned, b.planned], login, options());
+    expect(result.stopReason).toMatch(/failed preflight/);
+    expect(b.fake.reboots).toBe(0);
+  });
+
+  it("won't start a wave outside the window", async () => {
+    const a = await device(2, 1);
+    const result = await runWaves(
+      [a.planned],
+      login,
+      options({ window: "02:00-05:00", now: () => new Date(2026, 10, 7, 20) }),
+    );
+    expect(result.stopReason).toMatch(/outside the 02:00-05:00 window/);
+    expect(a.fake.commands).toEqual([]);
+  });
+
+  it("with --wait-for-window, waits for the window, then starts", async () => {
+    const a = await device(2, 1);
+    let clock = new Date(2026, 10, 7, 2, 16).getTime();
+    const lines: string[] = [];
+    const result = await runWaves(
+      [a.planned],
+      login,
+      options({
+        window: "03:00-05:00",
+        waitForWindow: true,
+        now: () => new Date(clock),
+        sleepMs: async (ms) => {
+          clock += ms;
+        },
+        log: (line) => lines.push(line),
+      }),
+    );
+    expect(lines[0]).toMatch(/Waiting for the 03:00-05:00 window \(about 44 min, until 03:00\)/);
+    expect(result.stopReason).toBe("");
+    expect(a.fake.reboots).toBe(1);
+  });
+
+  it("won't wait for a window that's most of a day away, or past the first wave", async () => {
+    const a = await device(2, 1);
+    const result = await runWaves(
+      [a.planned],
+      login,
+      options({
+        window: "03:00-05:00",
+        waitForWindow: true,
+        now: () => new Date(2026, 10, 7, 5, 30),
+      }),
+    );
+    expect(result.stopReason).toMatch(/opens in 22 hours/);
+    expect(a.fake.commands).toEqual([]);
+    expect(minutesUntilWindow("03:00-05:00", new Date(2026, 10, 7, 4))).toBe(0);
+    expect(minutesUntilWindow("23:00-04:00", new Date(2026, 10, 7, 22, 30))).toBe(30);
+  });
+
+  it("asks before attended waves, and stops on no", async () => {
+    const a = await device(2, 1, () => {}, "attended");
+    const questions: string[] = [];
+    const result = await runWaves(
+      [a.planned],
+      login,
+      options({
+        ask: async (q) => {
+          questions.push(q);
+          return false;
+        },
+      }),
+    );
+    expect(questions[0]).toMatch(/Reboot wave 1 \(1\): NN 2 nycmesh-2-omni/);
+    expect(result.stopReason).toMatch(/not confirmed/);
+    expect(a.fake.reboots).toBe(0);
+  });
+
+  it("keeps a separate package (gps) staged alongside, and checks it after the reboot", async () => {
+    const gps: LocalPackage = {
+      ...pkg,
+      name: "gps-6.49.23-mipsbe.npk",
+      size: 50,
+      extra: "gps",
+    };
+    const withGps = (f: FakeRouterOs) => {
+      f.packages += " 3   name=gps version=6.49.18\n";
+    };
+    const kept = await device(2, 1, (f) => {
+      withGps(f);
+      f.files.set(`/${gps.name}`, Buffer.alloc(50));
+    });
+    const result = await runWaves([kept.planned], login, options({ packages: [pkg, gps] }));
+    expect(result.devices[0]).toMatchObject({ state: "upgraded", keeps: ["gps"] });
+    expect(result.devices[0].warnings).toBeUndefined();
+    expect(kept.fake.packages).toMatch(/ name=gps version=6\.49\.23/);
+
+    // Not staged: preflight refuses, so the device isn't upgraded without it.
+    const missing = await device(3, 1, withGps);
+    const refused = await runWaves(
+      [missing.planned],
+      login,
+      options({ packages: [pkg, gps], maxPreflightFailed: 1 }),
+    );
+    expect(refused.devices[0].state).toBe("preflight-failed");
+    expect(refused.devices[0].problems[0]).toMatch(
+      /gps-6\.49\.23-mipsbe\.npk isn't staged.*lose gps/,
+    );
+    expect(missing.fake.reboots).toBe(0);
+  });
+
+  it("warns, without failing, when a kept package doesn't survive", () => {
+    const enabled = new Map([["gps", "6.49.18"]]);
+    expect(lostPackages(["gps"], enabled, "6.49.23")).toEqual(["gps is on 6.49.18, not 6.49.23"]);
+    expect(lostPackages(["gps"], new Map(), "6.49.23")).toEqual(["gps isn't enabled any more"]);
+    expect(lostPackages(["gps"], new Map([["gps", "6.49.23"]]), "6.49.23")).toEqual([]);
+  });
+
+  // NN536/NN769, 2026-11-08: SXTs that came back with a DHCP lease from the hub, at a new address.
+  async function finder(nn: number, sees: () => string[]) {
+    const fake = new FakeRouterOs({ identity: `nycmesh-${nn}-omni` });
+    fake.replies["/ip neighbor print terse"] = () =>
+      sees()
+        .map((line, i) => ` ${i} ${line}\n`)
+        .join("");
+    await fake.listen();
+    fakes.push(fake);
+    return fake;
+  }
+  const neighborLine = (identity: string, address: string) =>
+    `interface=wlan1,mesh address=${address} address4=${address} mac-address=02:00:00:00:00:01 identity=${identity} platform=MikroTik version=6.49.23 (stable) board=RBSXTsqG-5acD`;
+
+  /** A DHCP-addressed device (an SXT): its lease is `from` until it reboots, then `to`. */
+  const dhcpLease = (fake: FakeRouterOs, from: string, to: string) => () =>
+    ` 0 D address=${fake.reboots > 0 ? to : from}/24 network=10.0.0.0 interface=bridge\n`;
+
+  /** Routes the plan address until the device reboots, then only the new one. */
+  function movesOnReboot(fake: FakeRouterOs, from: string, to: string, opts: WaveOptions) {
+    const real = opts.connectTo as NonNullable<WaveOptions["connectTo"]>;
+    return (host: string) => {
+      if (host === from && fake.reboots > 0) return { host: "127.0.0.1", port: 1 };
+      if (host === to)
+        return fake.reboots > 0
+          ? { host: "127.0.0.1", port: fake.port }
+          : { host: "127.0.0.1", port: 1 };
+      return real(host);
+    };
+  }
+
+  it("finds a device that came back at another (DHCP) address, through its AP", async () => {
+    const ap = await finder(9, () => [
+      neighborLine("nycmesh-2-omni", target.fake.reboots > 0 ? "10.101.0.2" : "10.69.0.2"),
+    ]);
+    const target = await device(2, 1, (f) => {
+      f.neighbors = [neighborLine("nycmesh-9-omni", "10.69.0.9")];
+      f.addresses = dhcpLease(f, "10.69.0.2", "10.101.0.2");
+    });
+    const opts = options({
+      rebootTimeoutSec: 5,
+      movedLookupAfterSec: 0.3,
+      movedLookupEverySec: 0.2,
+    });
+    const lines: string[] = [];
+    const result = await runWaves([target.planned], login, {
+      ...opts,
+      connectTo: movesOnReboot(target.fake, "10.69.0.2", "10.101.0.2", opts),
+      log: (line) => lines.push(line),
+    });
+    expect(result.stopReason).toBe("");
+    expect(result.devices[0]).toMatchObject({
+      state: "upgraded",
+      host: "10.69.0.2",
+      address: "10.101.0.2",
+      finders: ["10.69.0.9"],
+    });
+    expect(result.devices[0].warnings).toEqual([
+      "management address moved from 10.69.0.2 to 10.101.0.2 (DHCP); update records/monitoring",
+    ]);
+    expect(target.fake.version).toBe("6.49.23 (stable)");
+    expect(lines.join("\n")).toMatch(/back after \d+s at 10\.101\.0\.2/);
+    // The AP was only ever asked for its neighbour table.
+    expect(new Set(ap.commands)).toEqual(new Set(["/ip neighbor print terse"]));
+    expect(ap.reboots).toBe(0);
+  });
+
+  it("still fails a device nobody sees again", async () => {
+    await finder(9, () => []);
+    const target = await device(2, 1, (f) => {
+      f.neighbors = [neighborLine("nycmesh-9-omni", "10.69.0.9")];
+      f.addresses = dhcpLease(f, "10.69.0.2", "10.101.0.2");
+      f.stayDown = true;
+    });
+    const result = await runWaves(
+      [target.planned],
+      login,
+      options({ rebootTimeoutSec: 1.5, movedLookupAfterSec: 0.2, movedLookupEverySec: 0.2 }),
+    );
+    expect(result.devices[0].state).toBe("failed");
+    expect(result.devices[0].problems[0]).toMatch(/didn't come back/);
+    expect(result.devices[0].address).toBeUndefined();
+  });
+
+  it("won't take a different device's answer at the new address", async () => {
+    // The AP reports nycmesh-2-omni at 10.101.0.2, but whatever answers there is someone else.
+    await finder(9, () => [neighborLine("nycmesh-2-omni", "10.101.0.2")]);
+    const impostor = await device(7, 9);
+    const target = await device(2, 1, (f) => {
+      f.neighbors = [neighborLine("nycmesh-9-omni", "10.69.0.9")];
+      f.addresses = dhcpLease(f, "10.69.0.2", "10.101.0.2");
+      f.stayDown = true;
+    });
+    const opts = options({
+      rebootTimeoutSec: 1.5,
+      movedLookupAfterSec: 0.2,
+      movedLookupEverySec: 0.2,
+    });
+    const real = opts.connectTo as NonNullable<WaveOptions["connectTo"]>;
+    const result = await runWaves([target.planned], login, {
+      ...opts,
+      connectTo: (host) =>
+        host === "10.101.0.2" ? { host: "127.0.0.1", port: impostor.fake.port } : real(host),
+    });
+    expect(result.devices[0].state).toBe("failed");
+    expect(result.devices[0].address).toBeUndefined();
+    expect(impostor.fake.reboots).toBe(0);
+  });
+
+  it("doesn't mistake another device at its old address for it", async () => {
+    // After the reboot, a different device holds 10.69.0.2; the AP sees ours at 10.101.0.2.
+    const ap = await finder(9, () => [
+      neighborLine("nycmesh-2-omni", target.fake.reboots > 0 ? "10.101.0.2" : "10.69.0.2"),
+    ]);
+    const other = await device(7, 9);
+    const target = await device(2, 1, (f) => {
+      f.neighbors = [neighborLine("nycmesh-9-omni", "10.69.0.9")];
+      f.addresses = dhcpLease(f, "10.69.0.2", "10.101.0.2");
+    });
+    const opts = options({
+      rebootTimeoutSec: 5,
+      movedLookupAfterSec: 0.3,
+      movedLookupEverySec: 0.2,
+    });
+    const moving = movesOnReboot(target.fake, "10.69.0.2", "10.101.0.2", opts);
+    const result = await runWaves([target.planned], login, {
+      ...opts,
+      connectTo: (host) =>
+        host === "10.69.0.2" && target.fake.reboots > 0
+          ? { host: "127.0.0.1", port: other.fake.port }
+          : moving(host),
+    });
+    expect(result.devices[0]).toMatchObject({ state: "upgraded", address: "10.101.0.2" });
+    expect(other.fake.reboots).toBe(0);
+    expect(ap.reboots).toBe(0);
+  });
+
+  it("preflight finds a device that moved on an earlier run, or through its via", async () => {
+    // NN 2: an earlier run recorded the move. NN 3: the plan's via sees it at its new address.
+    const via = await finder(9, () => [neighborLine("nycmesh-3-omni", "10.101.0.3")]);
+    const a = await device(2, 1, (f) => {
+      f.version = "6.49.23 (stable)";
+      f.addresses = " 0 D address=10.101.0.2/24 network=10.101.0.0 interface=bridge\n";
+    });
+    const b = await device(3, 1, (f) => {
+      f.addresses = " 0 D address=10.101.0.3/24 network=10.101.0.0 interface=bridge\n";
+    });
+    b.planned.via = "10.69.0.9";
+    const opts = options({ knownMoves: new Map([["10.69.0.2", "10.101.0.2"]]) });
+    const real = opts.connectTo as NonNullable<WaveOptions["connectTo"]>;
+    const result = await runWaves([a.planned, b.planned], login, {
+      ...opts,
+      connectTo: (host) =>
+        host === "10.69.0.2" || host === "10.69.0.3"
+          ? { host: "127.0.0.1", port: 1 }
+          : host === "10.101.0.2"
+            ? { host: "127.0.0.1", port: a.fake.port }
+            : host === "10.101.0.3"
+              ? { host: "127.0.0.1", port: b.fake.port }
+              : real(host),
+    });
+    const byNn = new Map(result.devices.map((d) => [d.nn, d]));
+    expect(byNn.get(2)).toMatchObject({ state: "already-upgraded", address: "10.101.0.2" });
+    expect(byNn.get(3)).toMatchObject({ state: "upgraded", address: "10.101.0.3" });
+    expect(b.fake.reboots).toBe(1);
+    expect(byNn.get(3)?.warnings?.[0]).toMatch(/moved from 10\.69\.0\.3 to 10\.101\.0\.3/);
+    expect(new Set(via.commands)).toEqual(new Set(["/ip neighbor print terse"]));
+  });
+
+  it("doesn't look for a static router elsewhere while its 10.69 address is slow to return", async () => {
+    // Waves 4–6, 2026-11-08: omnis reachable at their 10.68 WDS address a while before 10.69.
+    const wdsNeighbor = await finder(9, () => [neighborLine("nycmesh-2-omni", "10.68.0.2")]);
+    const router = await device(2, 1, (f) => {
+      f.neighbors = [neighborLine("nycmesh-9-omni", "10.69.0.9")];
+    });
+    const opts = options({ rebootTimeoutSec: 5, movedLookupAfterSec: 0, movedLookupEverySec: 0.1 });
+    const real = opts.connectTo as NonNullable<WaveOptions["connectTo"]>;
+    let rebootedAt = 0;
+    const result = await runWaves([router.planned], login, {
+      ...opts,
+      connectTo: (host) => {
+        if (router.fake.reboots > 0 && !rebootedAt) rebootedAt = Date.now();
+        // 10.69.0.2 unreachable for 1.5 s after the reboot; 10.68.0.2 would answer all along.
+        if (host === "10.69.0.2" && rebootedAt && Date.now() - rebootedAt < 1500) {
+          return { host: "127.0.0.1", port: 1 };
+        }
+        if (host === "10.68.0.2") return { host: "127.0.0.1", port: router.fake.port };
+        return real(host);
+      },
+    });
+    expect(result.devices[0]).toMatchObject({ state: "upgraded", dhcp: false });
+    expect(result.devices[0].address).toBeUndefined();
+    expect(result.devices[0].warnings).toBeUndefined();
+    expect(result.devices[0].finders).toBeUndefined();
+    expect(wdsNeighbor.commands).toEqual([]);
+  });
+
+  it("preflight won't take a static address for a move", async () => {
+    // An earlier run's results say it moved, but 10.69.0.2 is still configured, static.
+    const a = await device(2, 1);
+    const opts = options({
+      knownMoves: new Map([["10.69.0.2", "10.68.0.2"]]),
+      maxPreflightFailed: 1,
+    });
+    const real = opts.connectTo as NonNullable<WaveOptions["connectTo"]>;
+    const result = await runWaves([a.planned], login, {
+      ...opts,
+      connectTo: (host) =>
+        host === "10.69.0.2"
+          ? { host: "127.0.0.1", port: 1 }
+          : host === "10.68.0.2"
+            ? { host: "127.0.0.1", port: a.fake.port }
+            : real(host),
+    });
+    expect(result.devices[0].state).toBe("preflight-failed");
+    expect(result.devices[0].problems[0]).toMatch(/a static address it still has.*not a move/);
+    expect(a.fake.reboots).toBe(0);
+  });
+
+  it("remembers moves from earlier runs' results", () => {
+    const fleetData = mkdtempSync(path.join(tmpdir(), "fleet-data-"));
+    const write = (name: string, devices: object[]) => {
+      mkdirSync(path.join(fleetData, name));
+      writeFileSync(
+        path.join(fleetData, name, "results.json"),
+        JSON.stringify({
+          planPath: "",
+          mode: "reboot",
+          result: { devices, stoppedAt: null, stopReason: "" },
+        }),
+      );
+    };
+    write("upgrade-20261108-032209-reboot", [
+      { host: "10.96.134.56", address: "10.101.148.57" },
+      { host: "10.96.192.117", address: "10.101.3.180" },
+      { host: "10.69.4.43" },
+    ]);
+    write("upgrade-20261109-030000-reboot", [{ host: "10.96.192.117", address: "10.101.3.183" }]);
+    mkdirSync(path.join(fleetData, "check-20261109-040000"));
+    expect(loadKnownMoves(fleetData)).toEqual(
+      new Map([
+        ["10.96.134.56", "10.101.148.57"],
+        ["10.96.192.117", "10.101.3.183"],
+      ]),
+    );
+    expect(loadKnownMoves(path.join(fleetData, "missing"))).toEqual(new Map());
+  });
+
+  it("checks internet from the device, and from the node's router for a bridged SXT", async () => {
+    const router = await device(9, 2); // NN 9's router, not in this run
+    const sxt = await device(2, 1);
+    Object.assign(sxt.planned, { kind: "neighbor", via: "10.69.0.9" });
+    const lines: string[] = [];
+    const result = await runWaves([sxt.planned], login, {
+      ...options(),
+      log: (line) => lines.push(line),
+    });
+    expect(result.stopReason).toBe("");
+    expect(result.devices[0].state).toBe("upgraded");
+    expect(result.devices[0].internet).toMatchObject([
+      { from: "device", host: "10.69.0.2", before: true, after: true },
+      { from: "node router", host: "10.69.0.9", before: true, after: true },
+    ]);
+    expect(lines.join("\n")).toMatch(
+      /internet before: device ok \(1\.1\.1\.1 3\/3 4ms\), node router 10\.69\.0\.9 ok/,
+    );
+    expect(lines.join("\n")).toMatch(/healthy after \d+s, internet after: device ok/);
+    // The router was only pinged from, never rebooted.
+    expect(new Set(router.fake.commands)).toEqual(new Set([UPGRADE_COMMANDS.pingCloudflare]));
+    expect(router.fake.reboots).toBe(0);
+  });
+
+  it("fails, and stops, when a member loses internet", async () => {
+    const router = await device(9, 3);
+    // The SXT itself is fine; the member's router can't get out after the SXT's reboot.
+    const sxt = await device(2, 1);
+    Object.assign(sxt.planned, { kind: "neighbor", via: "10.69.0.9" });
+    router.fake.internet = () => sxt.fake.reboots === 0;
+    const next = await device(3, 2);
+    const result = await runWaves([sxt.planned, next.planned], login, options());
+    expect(result.stoppedAt).toBe(1);
+    expect(result.devices[0].state).toBe("failed");
+    expect(result.devices[0].problems[0]).toMatch(
+      /upgraded, but internet after: node router 10\.69\.0\.9 NO \(1\.1\.1\.1 0\/3, 8\.8\.8\.8 0\/3\)/,
+    );
+    expect(next.fake.reboots).toBe(0);
+  });
+
+  it("falls back to 8.8.8.8, and doesn't require internet a device never had", async () => {
+    const cloudflareDown = await device(2, 1, (f) => {
+      f.replies["/ping 1.1.1.1 count=3"] = "    sent=3 received=0 packet-loss=100%\n";
+    });
+    const offline = await device(3, 1, (f) => {
+      f.internet = false;
+    });
+    const result = await runWaves([cloudflareDown.planned, offline.planned], login, options());
+    expect(result.stopReason).toBe("");
+    const byNn = new Map(result.devices.map((d) => [d.nn, d]));
+    expect(byNn.get(2)?.internet?.[0]).toMatchObject({
+      before: true,
+      after: true,
+      afterDetail: "8.8.8.8 3/3 4ms",
+    });
+    expect(byNn.get(3)).toMatchObject({ state: "upgraded" });
+    expect(byNn.get(3)?.notes.join("; ")).toMatch(
+      /no internet before the reboot from device: not required after/,
+    );
+  });
+
+  it("Ctrl-C during preflight: that wave isn't rebooted", async () => {
+    const a = await device(2, 1);
+    let stop = false;
+    const result = await runWaves([a.planned], login, {
+      ...options(),
+      shouldStop: () => stop,
+      log: (line) => {
+        if (/preflight/.test(line)) stop = true; // pressed while the wave is being checked
+      },
+    });
+    expect(result.stopReason).toMatch(
+      /stopped \(Ctrl-C\) after preflight, before rebooting wave 1/,
+    );
+    expect(a.fake.reboots).toBe(0);
+  });
+
+  it("only ever sends commands from its list", async () => {
+    const a = await device(2, 1);
+    await runWaves([a.planned], login, options({ binaryBackup: true }));
+    const allowed = new Set<string>(Object.values(UPGRADE_COMMANDS));
+    expect(a.fake.commands.filter((c) => !allowed.has(c))).toEqual([]);
+  });
+});

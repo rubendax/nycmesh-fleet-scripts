@@ -1,0 +1,153 @@
+/**
+ * SSH plumbing shared by the fleet-upgrade device modules (staging-ssh.ts,
+ * upgrade-ssh.ts, audit-ssh.ts). Nothing here decides *what* is sent: each of
+ * those modules has its own fixed command list and checks it before calling
+ * exec() here.
+ */
+
+import { Client, type ClientChannel, type SFTPWrapper } from "ssh2";
+
+import { SSH_ALGORITHMS, type SshLogin } from "../fleet-survey/readonly-ssh.ts";
+
+export interface Connection {
+  client: Client;
+  host: string;
+  sftp(): Promise<SFTPWrapper>;
+}
+
+export function connect(
+  host: string,
+  login: SshLogin,
+  connectTimeoutSec: number,
+  port = 22,
+): Promise<Connection> {
+  return new Promise((resolve, reject) => {
+    const client = new Client();
+    let settled = false;
+    let sftp: Promise<SFTPWrapper> | null = null;
+
+    client.on("ready", () => {
+      settled = true;
+      resolve({
+        client,
+        host,
+        sftp: () => {
+          sftp ??= new Promise((ok, fail) =>
+            client.sftp((err, wrapper) =>
+              err ? fail(new Error(`SFTP on ${host} failed: ${err.message}`)) : ok(wrapper),
+            ),
+          );
+          return sftp;
+        },
+      });
+    });
+    client.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`SSH connection to ${host} failed: ${err.message}`));
+      }
+    });
+    // A device mid-reboot can drop the connection before the handshake finishes.
+    client.on("close", () => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`SSH connection to ${host} closed before it was ready`));
+      }
+    });
+
+    client.connect({
+      host,
+      port,
+      username: login.username,
+      password: login.password,
+      readyTimeout: connectTimeoutSec * 1000,
+      algorithms: SSH_ALGORITHMS,
+    });
+  });
+}
+
+/**
+ * Run one command over SSH exec (no shell, no pty) and return its output.
+ * `answer`, if given, is sent once when the output matches its prompt
+ * (RouterOS's "[y/N]" confirmations).
+ */
+export function exec(
+  conn: Connection,
+  command: string,
+  timeoutSec: number,
+  answer?: { prompt: RegExp; reply: string },
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: string[] = [];
+    let channel: ClientChannel | null = null;
+    let answered = false;
+    const timer = setTimeout(() => {
+      channel?.close();
+      reject(new Error(`"${command}" on ${conn.host} timed out after ${timeoutSec}s`));
+    }, timeoutSec * 1000);
+
+    conn.client.exec(command, (err, ch) => {
+      if (err) {
+        clearTimeout(timer);
+        reject(new Error(`"${command}" on ${conn.host} failed: ${err.message}`));
+        return;
+      }
+      channel = ch;
+      const onData = (data: Buffer) => {
+        chunks.push(data.toString("utf-8"));
+        if (answer && !answered && answer.prompt.test(chunks.join(""))) {
+          answered = true;
+          ch.write(answer.reply);
+        }
+      };
+      ch.on("data", onData);
+      ch.stderr.on("data", onData);
+      ch.on("close", () => {
+        clearTimeout(timer);
+        resolve(chunks.join("").replace(/\r\n?/g, "\n"));
+      });
+    });
+  });
+}
+
+export async function withTimeout<T>(
+  what: string,
+  timeoutSec: number,
+  task: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`${what} timed out after ${timeoutSec}s`));
+    }, timeoutSec * 1000);
+  });
+  try {
+    return await Promise.race([task(controller.signal), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface RemoteFile {
+  name: string;
+  size: number;
+  isDirectory: boolean;
+}
+
+/** The files in RouterOS's root directory, over SFTP. */
+export async function listRoot(conn: Connection, timeoutSec: number): Promise<RemoteFile[]> {
+  return withTimeout(`listing files on ${conn.host}`, timeoutSec, async () => {
+    const wrapper = await conn.sftp();
+    const entries = await new Promise<
+      { filename: string; attrs: { size?: number; mode?: number } }[]
+    >((ok, fail) => wrapper.readdir("/", (err, list) => (err ? fail(err) : ok(list))));
+    return entries.map((entry) => ({
+      name: entry.filename,
+      size: entry.attrs.size ?? 0,
+      // S_IFDIR
+      isDirectory: ((entry.attrs.mode ?? 0) & 0o170000) === 0o040000,
+    }));
+  });
+}

@@ -1,0 +1,59 @@
+/**
+ * Device access for the meshaddr accept-rule tool (pnpm fix:meshaddr-accept),
+ * which prepares RouterOS 7 devices for their upgrade. It can send only the
+ * fixed commands in FIREWALL_COMMANDS, by key:
+ * - prints and exports, which change nothing;
+ * - `addAccept`, only with --apply: adds one input rule accepting
+ *   src-address-list=meshaddr, placed directly above the enabled
+ *   `drop src-address-list=!meshaddr` input rule. An accept rule can't cut
+ *   anyone off. In the find, `!disabled`, not `disabled=no`: RouterOS 7
+ *   matches nothing with `disabled=no` (checked on NN677, 7.22.1), and the add
+ *   then fails with "no such item" and changes nothing. The caller only sends
+ *   it after checking that the !meshaddr drop is the only enabled input drop
+ *   rule mentioning meshaddr, so the find picks exactly that rule.
+ *
+ * Nothing read from the network or the command line is ever put into a
+ * command. Keep this file small enough to review by reading it.
+ */
+
+import type { SshLogin } from "../fleet-survey/readonly-ssh.ts";
+import { connect, exec } from "./ssh-common.ts";
+
+/** Marks the rule this tool adds, so a second run recognises it. */
+export const ACCEPT_COMMENT = "accept meshaddr (added before the v7 upgrade)";
+
+export const FIREWALL_COMMANDS = {
+  identity: "/system identity print",
+  resource: "/system resource print",
+  /** Exports, not `print terse`: print leaves values with spaces unquoted. Static rules, in order. */
+  filterExport: "/ip firewall filter export terse",
+  addressListExport: "/ip firewall address-list export terse",
+  addAccept: `/ip firewall filter add chain=input action=accept src-address-list=meshaddr comment="${ACCEPT_COMMENT}" place-before=[find where chain=input action=drop src-address-list="!meshaddr" !disabled dynamic=no]`,
+} as const;
+
+export type FirewallCommand = keyof typeof FIREWALL_COMMANDS;
+
+const ALLOWED = new Set<string>(Object.values(FIREWALL_COMMANDS));
+
+export interface FirewallSession {
+  run(command: FirewallCommand, timeoutSec: number): Promise<string>;
+  close(): void;
+}
+
+export async function openFirewallSession(
+  host: string,
+  login: SshLogin,
+  connectTimeoutSec: number,
+  /** Tests only. */
+  port = 22,
+): Promise<FirewallSession> {
+  const conn = await connect(host, login, connectTimeoutSec, port);
+  return {
+    run: (key, timeoutSec) => {
+      const command = FIREWALL_COMMANDS[key];
+      if (!ALLOWED.has(command)) throw new Error(`Refusing to send ${command}`);
+      return exec(conn, command, timeoutSec);
+    },
+    close: () => conn.client.end(),
+  };
+}
