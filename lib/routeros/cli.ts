@@ -96,3 +96,64 @@ export function runExit(counts: RunCounts, resultsCsv: string): { code: 0 | 3; l
 
 /** What a failure becomes: "unreachable" if the device never answered, else "error". */
 export const failureOutcome = (connected: boolean) => (connected ? "error" : "unreachable");
+
+// ── Stopping at the first failure ─────────────────────────────────────────
+
+/**
+ * With --apply, the fix tools start no more devices after the first change
+ * that was undone ("reverted") or went wrong on a device that answered
+ * ("error"): the same change will likely go wrong the same way on the next
+ * device, so a person looks first. Devices already in progress finish.
+ * Unreachable devices and ones left for a person don't stop a run.
+ * --keep-going turns this off.
+ */
+export const stopsTheRun = (outcome: string) => outcome === "reverted" || outcome === "error";
+
+export function haltedLine(
+  first: { nn: number | null; host: string; outcome: string; detail: string },
+  notStarted: number,
+): string {
+  return [
+    `STOPPED after the first failure: ${first.outcome} on NN ${first.nn ?? "?"} ${first.host}: ${first.detail}`,
+    `${notStarted} device${notStarted === 1 ? "" : "s"} not started. Look at it, then run the same command again`,
+    "(devices already done are left alone), or add --keep-going to carry on past failures.",
+  ].join("\n");
+}
+
+export interface DeviceRunOptions {
+  /** Devices at a time. */
+  workers: number;
+  /** Start no more devices after the first stopsTheRun outcome (--apply without --keep-going). */
+  haltOnFailure: boolean;
+  /** Ctrl-C: start no more devices. */
+  stopping: () => boolean;
+}
+
+/**
+ * Runs task on each item, `workers` at a time, in order, until done, Ctrl-C,
+ * or (with haltOnFailure) the first reverted / error outcome. Devices already
+ * in progress always finish. onResult sees each result as it comes in.
+ */
+export async function runDevices<T, R extends { outcome: string }>(
+  items: T[],
+  options: DeviceRunOptions,
+  task: (item: T) => Promise<R>,
+  onResult?: (result: R) => void,
+): Promise<{ results: R[]; notStarted: number; firstFailure: R | null }> {
+  const results: R[] = [];
+  let next = 0;
+  let firstFailure: R | null = null;
+  const more = () =>
+    next < items.length && !options.stopping() && !(options.haltOnFailure && firstFailure);
+  await Promise.all(
+    Array.from({ length: Math.min(Math.max(1, options.workers), items.length) }, async () => {
+      while (more()) {
+        const result = await task(items[next++]);
+        results.push(result);
+        if (!firstFailure && stopsTheRun(result.outcome)) firstFailure = result;
+        onResult?.(result);
+      }
+    }),
+  );
+  return { results, notStarted: items.length - next, firstFailure };
+}

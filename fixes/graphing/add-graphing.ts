@@ -19,7 +19,8 @@
  *      their own, so they're ignored), and answer pings to 1.1.1.1 if it
  *      did before.
  * If a check fails, the entries this run added are removed again, and the
- * device is reported as "reverted".
+ * device is reported as "reverted". The run then starts no more devices
+ * (--keep-going to carry on).
  *
  * Only empty menus get an add. Left alone, and reported:
  * - interface graphing for specific interfaces only (someone chose those):
@@ -45,7 +46,13 @@ import { parseArgs } from "node:util";
 import { FLEET_DATA_DIR } from "../../lib/data-dir.ts";
 import { formatStamp, writeFileAtomic } from "../../lib/files.ts";
 import { loadFleetConfigs } from "../../lib/fleet-configs.ts";
-import { failureOutcome, onCtrlC, runExit } from "../../lib/routeros/cli.ts";
+import {
+  failureOutcome,
+  haltedLine,
+  onCtrlC,
+  runDevices,
+  runExit,
+} from "../../lib/routeros/cli.ts";
 import {
   fileSafe,
   looksLikeCommandError,
@@ -383,6 +390,7 @@ Options:
   --ros 6 | 7 | all           RouterOS versions to add on (default 6; checked live)
   --workers <n>               devices at a time (default 4)
   --settle <seconds>          wait before checking OSPF and ping after adding (default ${DEFAULT_SETTLE_SEC})
+  --keep-going                with --apply, carry on after a device is reverted or errors (default: stop)
   --min-free-memory <MiB>     skip devices with less free memory (default ${DEFAULT_MIN_FREE_MIB})`;
 
 interface Target {
@@ -424,6 +432,7 @@ async function main(): Promise<void> {
       ros: { type: "string", default: "6" },
       workers: { type: "string", default: "4" },
       settle: { type: "string" },
+      "keep-going": { type: "boolean", default: false },
       "min-free-memory": { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     } as const,
@@ -496,37 +505,34 @@ async function main(): Promise<void> {
       (Number.isFinite(minFreeMiB) && minFreeMiB >= 0 ? minFreeMiB : DEFAULT_MIN_FREE_MIB) *
       1024 ** 2,
   };
-  const results: DeviceResult[] = [];
-  let next = 0;
-  const workers = Math.max(1, Number.parseInt(args.workers, 10) || 4);
-  await Promise.all(
-    Array.from({ length: Math.min(workers, targets.length) }, async () => {
-      while (!stopping() && next < targets.length) {
-        const target = targets[next++];
-        const base = `${target.nn ?? "x"}-${fileSafe(target.host)}`;
-        const result = await fixDevice(
-          target.host,
-          target.nn,
-          { username, password },
-          {
-            ...options,
-            expectedIdentity: target.identity || undefined,
-            saveExport: (when, text) =>
-              writeFileAtomic(path.join(outDir, `${base}-graphing-${when}.rsc`), text),
-          },
-        );
-        results.push(result);
-        console.log(
-          `  ${result.outcome.padEnd(14)} NN ${String(result.nn ?? "?").padEnd(5)} ${result.host.padEnd(15)} ${result.identity.padEnd(28)} ${result.version.padEnd(20)} ${result.detail}`,
-        );
-      }
-    }),
+  const halt = args.apply && !args["keep-going"];
+  const { results, notStarted, firstFailure } = await runDevices(
+    targets,
+    { workers: Number.parseInt(args.workers, 10) || 4, haltOnFailure: halt, stopping },
+    (target) => {
+      const base = `${target.nn ?? "x"}-${fileSafe(target.host)}`;
+      return fixDevice(
+        target.host,
+        target.nn,
+        { username, password },
+        {
+          ...options,
+          expectedIdentity: target.identity || undefined,
+          saveExport: (when, text) =>
+            writeFileAtomic(path.join(outDir, `${base}-graphing-${when}.rsc`), text),
+        },
+      );
+    },
+    (result) =>
+      console.log(
+        `  ${result.outcome.padEnd(14)} NN ${String(result.nn ?? "?").padEnd(5)} ${result.host.padEnd(15)} ${result.identity.padEnd(28)} ${result.version.padEnd(20)} ${result.detail}`,
+      ),
   );
 
   results.sort((a, b) => (a.nn ?? 0) - (b.nn ?? 0) || a.host.localeCompare(b.host));
   writeFileAtomic(
     path.join(outDir, "results.json"),
-    `${JSON.stringify({ apply: args.apply, ros: args.ros, results }, null, 2)}\n`,
+    `${JSON.stringify({ apply: args.apply, ros: args.ros, notStarted, results }, null, 2)}\n`,
   );
   const quote = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
   writeFileAtomic(
@@ -565,7 +571,8 @@ async function main(): Promise<void> {
       `To add it on these: pnpm fix:graphing --apply --ros ${args.ros} --host ${need.join(",")}`,
     );
   }
-  if (stopping()) console.log("Stopped (Ctrl-C) before every device was done.");
+  if (halt && firstFailure) console.log(`\n${haltedLine(firstFailure, notStarted)}\n`);
+  else if (stopping()) console.log("Stopped (Ctrl-C) before every device was done.");
   console.log(`Wrote ${outDir} (graphing exports before/after each device are kept there)`);
   const exit = runExit(
     {

@@ -2,7 +2,7 @@
  * Device access for the meshaddr accept-rule tool (pnpm fix:meshaddr-accept),
  * which prepares RouterOS 7 devices for their upgrade. It can send only the
  * fixed commands in FIREWALL_COMMANDS, by key:
- * - prints and exports, which change nothing;
+ * - prints, exports and 3-packet pings, which change nothing;
  * - `addAccept`, only with --apply: adds one input rule accepting
  *   src-address-list=meshaddr, placed directly above the enabled
  *   `drop src-address-list=!meshaddr` input rule. An accept rule can't cut
@@ -11,6 +11,10 @@
  *   then fails with "no such item" and changes nothing. The caller only sends
  *   it after checking that the !meshaddr drop is the only enabled input drop
  *   rule mentioning meshaddr, so the find picks exactly that rule.
+ * - `removeAccept`, only to undo an add this run just made, when the checks
+ *   after it fail: removes input accept rules carrying this tool's comment.
+ *   The caller never adds when such a rule is already there, so the only one
+ *   it can match is the one just added.
  *
  * Nothing read from the network or the command line is ever put into a
  * command. Keep this file small enough to review by reading it.
@@ -28,7 +32,11 @@ export const FIREWALL_COMMANDS = {
   /** Exports, not `print terse`: print leaves values with spaces unquoted. Static rules, in order. */
   filterExport: "/ip firewall filter export terse",
   addressListExport: "/ip firewall address-list export terse",
+  ospfNeighbors: "/routing ospf neighbor print terse",
+  ping: "/ping 1.1.1.1 count=3",
+  pingFallback: "/ping 8.8.8.8 count=3",
   addAccept: `/ip firewall filter add chain=input action=accept src-address-list=meshaddr comment="${ACCEPT_COMMENT}" place-before=[find where chain=input action=drop src-address-list="!meshaddr" !disabled dynamic=no]`,
+  removeAccept: `/ip firewall filter remove [find where chain=input action=accept src-address-list=meshaddr comment="${ACCEPT_COMMENT}"]`,
 } as const;
 
 export type FirewallCommand = keyof typeof FIREWALL_COMMANDS;

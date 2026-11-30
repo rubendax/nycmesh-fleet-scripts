@@ -19,7 +19,8 @@
  *      interval), the router must still have every OSPF neighbour it had in
  *      Full before, and answer pings to 1.1.1.1 if it did before.
  * If a check fails, the rules this run enabled are disabled again, and the
- * router is reported as "reverted".
+ * router is reported as "reverted". The run then starts no more routers
+ * (--keep-going to carry on).
  *
  * Routers whose filters aren't the standard ones (a drop rule on the same
  * bridge with other matchers, no mesh rule at all) are left for a person.
@@ -37,7 +38,13 @@ import { parseArgs } from "node:util";
 import { FLEET_DATA_DIR } from "../../lib/data-dir.ts";
 import { formatStamp, writeFileAtomic } from "../../lib/files.ts";
 import { loadFleetConfigs } from "../../lib/fleet-configs.ts";
-import { failureOutcome, onCtrlC, runExit } from "../../lib/routeros/cli.ts";
+import {
+  failureOutcome,
+  haltedLine,
+  onCtrlC,
+  runDevices,
+  runExit,
+} from "../../lib/routeros/cli.ts";
 import {
   fileSafe,
   looksLikeCommandError,
@@ -328,7 +335,8 @@ const HELP = `Check (default) or, with --apply, re-enable the standard bridge is
 Options:
   --host 10.69.2.6,10.69.2.22   routers to look at (required)
   --apply                       enable them, one router at a time (default: check only)
-  --settle <seconds>            wait before checking OSPF and ping after enabling (default ${DEFAULT_SETTLE_SEC})`;
+  --settle <seconds>            wait before checking OSPF and ping after enabling (default ${DEFAULT_SETTLE_SEC})
+  --keep-going                  with --apply, carry on after a router is reverted or errors (default: stop)`;
 
 /** Each host's NN and identity, from its newest fleet export. */
 function knownDevices(): Map<string, { nn: number; identity: string }> {
@@ -351,6 +359,7 @@ async function main(): Promise<void> {
       host: { type: "string" },
       apply: { type: "boolean", default: false },
       settle: { type: "string" },
+      "keep-going": { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     } as const,
   });
@@ -389,32 +398,35 @@ async function main(): Promise<void> {
     quit: "Quitting now. Check the router in progress by hand.",
   });
 
-  const results: DeviceResult[] = [];
-  for (const host of hosts) {
-    if (stopping()) break;
-    const device = known.get(host);
-    const base = `${device?.nn ?? "x"}-${fileSafe(host)}`;
-    const result = await fixDevice(
-      host,
-      device?.nn ?? null,
-      { username, password },
-      {
-        apply: args.apply,
-        settleSec: Number.isFinite(settleSec) && settleSec >= 0 ? settleSec : DEFAULT_SETTLE_SEC,
-        expectedIdentity: device?.identity || undefined,
-        saveExport: (when, text) =>
-          writeFileAtomic(path.join(outDir, `${base}-filter-${when}.rsc`), text),
-      },
-    );
-    results.push(result);
-    console.log(
-      `  ${result.outcome.padEnd(14)} NN ${String(result.nn ?? "?").padEnd(5)} ${host.padEnd(15)} ${result.identity.padEnd(26)} ${result.detail}`,
-    );
-  }
+  const halt = args.apply && !args["keep-going"];
+  const { results, notStarted, firstFailure } = await runDevices(
+    hosts,
+    { workers: 1, haltOnFailure: halt, stopping },
+    (host) => {
+      const device = known.get(host);
+      const base = `${device?.nn ?? "x"}-${fileSafe(host)}`;
+      return fixDevice(
+        host,
+        device?.nn ?? null,
+        { username, password },
+        {
+          apply: args.apply,
+          settleSec: Number.isFinite(settleSec) && settleSec >= 0 ? settleSec : DEFAULT_SETTLE_SEC,
+          expectedIdentity: device?.identity || undefined,
+          saveExport: (when, text) =>
+            writeFileAtomic(path.join(outDir, `${base}-filter-${when}.rsc`), text),
+        },
+      );
+    },
+    (result) =>
+      console.log(
+        `  ${result.outcome.padEnd(14)} NN ${String(result.nn ?? "?").padEnd(5)} ${result.host.padEnd(15)} ${result.identity.padEnd(26)} ${result.detail}`,
+      ),
+  );
 
   writeFileAtomic(
     path.join(outDir, "results.json"),
-    `${JSON.stringify({ apply: args.apply, results }, null, 2)}\n`,
+    `${JSON.stringify({ apply: args.apply, notStarted, results }, null, 2)}\n`,
   );
   const quote = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
   writeFileAtomic(
@@ -443,7 +455,8 @@ async function main(): Promise<void> {
   console.log(
     `\n  ok ${count("ok")}   ${args.apply ? `enabled ${count("enabled")}   reverted ${count("reverted")}` : `needs enabling ${count("needs-enable")}`}   needs a person ${count("needs-a-person")}   skipped ${count("skipped")}   unreachable ${count("unreachable")}   error ${count("error")}`,
   );
-  if (stopping()) console.log("Stopped (Ctrl-C) before every router was done.");
+  if (halt && firstFailure) console.log(`\n${haltedLine(firstFailure, notStarted)}\n`);
+  else if (stopping()) console.log("Stopped (Ctrl-C) before every router was done.");
   console.log(`Wrote ${outDir} (bridge filter exports before/after each router are kept there)`);
   const exit = runExit(
     {

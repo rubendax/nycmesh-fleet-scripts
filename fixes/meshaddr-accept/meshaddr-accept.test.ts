@@ -152,25 +152,38 @@ describe("fixDevice against a fake RouterOS", () => {
   afterEach(() => fake.close());
   const login = { username: "admin", password: "pw" };
   const nn527 = { nn: 527, host: "127.0.0.1", identity: "nycmesh-527-core" };
+  const check = { apply: false, settleSec: 0, sleep: async () => {} };
+  const apply = { ...check, apply: true };
 
-  /** A v7 device whose filter export changes when our add command arrives. */
-  async function v7(filters: string): Promise<{ added: () => boolean }> {
+  /** A v7 device whose filter export follows our add and remove commands. */
+  async function v7(filters: string) {
     fake = new FakeRouterOs({ identity: "nycmesh-527-core", version: "7.22.1 (stable)" });
-    let current = filters;
-    let added = false;
-    fake.replies[FIREWALL_COMMANDS.filterExport] = () => current;
+    const state = { current: filters, added: false, onAdd: () => {} };
+    fake.replies[FIREWALL_COMMANDS.filterExport] = () => state.current;
     fake.replies[FIREWALL_COMMANDS.addressListExport] = MESH_LIST;
     fake.replies[FIREWALL_COMMANDS.addAccept] = () => {
-      added = true;
-      const lines = current.split("\n");
+      state.added = true;
+      const lines = state.current.split("\n");
       lines.splice(lines.indexOf(meshDrop), 0, ours);
-      current = lines.join("\n");
+      state.current = lines.join("\n");
+      state.onAdd();
+      return "";
+    };
+    fake.replies[FIREWALL_COMMANDS.removeAccept] = () => {
+      state.current = state.current
+        .split("\n")
+        .filter((l) => l !== ours)
+        .join("\n");
       return "";
     };
     await fake.listen();
-    return { added: () => added };
+    return state;
   }
 
+  const changes = () =>
+    fake.commands.filter(
+      (c) => c === FIREWALL_COMMANDS.addAccept || c === FIREWALL_COMMANDS.removeAccept,
+    );
   const sentOnlyKnown = () =>
     expect(
       fake.commands.filter((c) => !Object.values(FIREWALL_COMMANDS).includes(c as never)),
@@ -178,53 +191,137 @@ describe("fixDevice against a fake RouterOS", () => {
 
   it("checks without changing anything", async () => {
     const state = await v7(NN527);
-    const result = await fixDevice(nn527, login, { apply: false }, fake.port);
+    const result = await fixDevice(nn527, login, check, fake.port);
     expect(result).toMatchObject({ outcome: "needs-rule", version: "7.22.1 (stable)" });
-    expect(state.added()).toBe(false);
-    expect(fake.commands).not.toContain(FIREWALL_COMMANDS.addAccept);
+    expect(state.added).toBe(false);
+    expect(changes()).toEqual([]);
     sentOnlyKnown();
   });
 
-  it("adds the rule above the drop with --apply, and confirms it", async () => {
+  it("adds the rule above the drop with --apply, and confirms the device kept its neighbours", async () => {
     const state = await v7(NN4462);
     const saved: string[] = [];
     const result = await fixDevice(
       nn527,
       login,
-      { apply: true, saveExport: (when) => saved.push(when) },
+      { ...apply, saveExport: (when) => saved.push(when) },
       fake.port,
     );
-    expect(result).toMatchObject({ outcome: "added", dropsAbove: ["drop in-bridge-port=wlan2"] });
-    expect(state.added()).toBe(true);
+    expect(result).toMatchObject({
+      outcome: "added",
+      dropsAbove: ["drop in-bridge-port=wlan2"],
+      ospfBefore: ["10.69.0.1"],
+      ospfAfter: ["10.69.0.1"],
+    });
+    expect(state.added).toBe(true);
     expect(saved).toEqual(["before", "after"]);
+    expect(changes()).toEqual([FIREWALL_COMMANDS.addAccept]);
     sentOnlyKnown();
   });
 
   it("does nothing on a device that's already fine, even with --apply", async () => {
     const state = await v7(NN904);
-    const result = await fixDevice(nn527, login, { apply: true }, fake.port);
+    const result = await fixDevice(nn527, login, apply, fake.port);
     expect(result.outcome).toBe("ok");
-    expect(state.added()).toBe(false);
+    expect(state.added).toBe(false);
   });
 
-  it("reports an error if the rule isn't in place afterwards", async () => {
+  it("reports an error, with nothing to undo, if RouterOS refuses the add", async () => {
     await v7(NN527);
     fake.replies[FIREWALL_COMMANDS.addAccept] = "failure: item not found";
-    const result = await fixDevice(nn527, login, { apply: true }, fake.port);
+    const result = await fixDevice(nn527, login, apply, fake.port);
     expect(result).toMatchObject({
       outcome: "error",
-      detail: expect.stringContaining("failure: item not found"),
+      detail: expect.stringMatching(/wasn't added.*failure: item not found.*nothing changed/),
     });
+    expect(changes()).toEqual([FIREWALL_COMMANDS.addAccept]);
+  });
+
+  it("removes the rule again if it lands in the wrong place", async () => {
+    const state = await v7(NN527);
+    fake.replies[FIREWALL_COMMANDS.addAccept] = () => {
+      state.current = `${state.current}\n${ours}`; // at the bottom, below the drop
+      return "";
+    };
+    const saved: string[] = [];
+    const result = await fixDevice(
+      nn527,
+      login,
+      { ...apply, saveExport: (when) => saved.push(when) },
+      fake.port,
+    );
+    expect(result).toMatchObject({
+      outcome: "reverted",
+      detail: expect.stringMatching(/not directly above.*removed the rule again/),
+    });
+    expect(state.current).toBe(NN527);
+    expect(saved).toEqual(["before", "after", "reverted"]);
+  });
+
+  it("removes the rule again if the device loses an OSPF neighbour", async () => {
+    const state = await v7(NN527);
+    state.onAdd = () => {
+      fake.ospfNeighbors = "";
+    };
+    const result = await fixDevice(nn527, login, apply, fake.port);
+    expect(result.outcome).toBe("reverted");
+    expect(result.detail).toMatch(/lost OSPF neighbours 10\.69\.0\.1/);
+    expect(state.current).toBe(NN527);
+    expect(changes()).toEqual([FIREWALL_COMMANDS.addAccept, FIREWALL_COMMANDS.removeAccept]);
+    sentOnlyKnown();
+  });
+
+  it("removes the rule again if the internet stops answering", async () => {
+    const state = await v7(NN527);
+    state.onAdd = () => {
+      fake.internet = false;
+    };
+    const result = await fixDevice(nn527, login, apply, fake.port);
+    expect(result).toMatchObject({
+      outcome: "reverted",
+      detail: expect.stringContaining("1.1.1.1 and 8.8.8.8 stopped answering"),
+    });
+    expect(state.current).toBe(NN527);
+  });
+
+  it("doesn't require internet that wasn't there before", async () => {
+    await v7(NN527);
+    fake.internet = false;
+    expect((await fixDevice(nn527, login, apply, fake.port)).outcome).toBe("added");
+  });
+
+  it("is an error if the undo doesn't take", async () => {
+    const state = await v7(NN527);
+    state.onAdd = () => {
+      fake.ospfNeighbors = "";
+    };
+    fake.replies[FIREWALL_COMMANDS.removeAccept] = "failure: no such item";
+    const result = await fixDevice(nn527, login, apply, fake.port);
+    expect(result).toMatchObject({
+      outcome: "error",
+      detail: expect.stringContaining("still there; look at it by hand"),
+    });
+  });
+
+  it("leaves a device that already has this tool's rule out of place to a person", async () => {
+    const state = await v7(`${NN527}\n${ours}`);
+    const result = await fixDevice(nn527, login, apply, fake.port);
+    expect(result).toMatchObject({
+      outcome: "needs-a-person",
+      detail: expect.stringContaining("already there, but not in place"),
+    });
+    expect(state.added).toBe(false);
+    expect(changes()).toEqual([]);
   });
 
   it("skips a v6 device and a different device at the address", async () => {
     fake = new FakeRouterOs({ identity: "nycmesh-527-core", version: "6.49.18 (long-term)" });
     await fake.listen();
-    expect((await fixDevice(nn527, login, { apply: true }, fake.port)).outcome).toBe("skipped");
+    expect((await fixDevice(nn527, login, apply, fake.port)).outcome).toBe("skipped");
     fake.close();
     fake = new FakeRouterOs({ identity: "nycmesh-999-omni", version: "7.22.1 (stable)" });
     await fake.listen();
-    const result = await fixDevice(nn527, login, { apply: true }, fake.port);
+    const result = await fixDevice(nn527, login, apply, fake.port);
     expect(result).toMatchObject({ outcome: "skipped", detail: expect.stringContaining("999") });
     expect(fake.commands).not.toContain(FIREWALL_COMMANDS.addAccept);
   });
@@ -236,7 +333,7 @@ describe("fixDevice on a device that doesn't answer", () => {
     const result = await fixDevice(
       { nn: 527, host: "127.0.0.1", identity: "nycmesh-527-core" },
       { username: "admin", password: "pw" },
-      { apply: true },
+      { apply: true, settleSec: 0 },
       1,
     );
     expect(result.outcome).toBe("unreachable");
