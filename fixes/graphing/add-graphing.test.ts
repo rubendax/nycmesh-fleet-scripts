@@ -77,9 +77,14 @@ describe("fixDevice against a fake RouterOS", () => {
     settleSec: 0,
     rosVersions: [6],
     minFreeMemoryBytes: 16 * 1024 ** 2,
-    expectedIdentity: "nycmesh-1001-omni",
     sleep: async () => {},
   };
+  const target = (nn: number) => ({
+    nn,
+    host: "127.0.0.1",
+    identity: "nycmesh-1001-omni",
+    rosVersion: "",
+  });
 
   /** A router whose graphing exports follow the add/remove commands. */
   async function router(start: { interface?: string; resource?: string } = {}) {
@@ -110,13 +115,7 @@ describe("fixDevice against a fake RouterOS", () => {
 
   it("checks without changing anything", async () => {
     await router();
-    const result = await fixDevice(
-      "127.0.0.1",
-      1001,
-      login,
-      { ...options, apply: false },
-      fake.port,
-    );
+    const result = await fixDevice(target(1001), login, { ...options, apply: false }, fake.port);
     expect(result).toMatchObject({ outcome: "needs-add", added: [] });
     expect(changes()).toEqual([]);
     sentOnlyKnown();
@@ -124,13 +123,7 @@ describe("fixDevice against a fake RouterOS", () => {
 
   it("adds both and confirms the router kept its neighbours", async () => {
     const state = await router();
-    const result = await fixDevice(
-      "127.0.0.1",
-      1001,
-      login,
-      { ...options, apply: true },
-      fake.port,
-    );
+    const result = await fixDevice(target(1001), login, { ...options, apply: true }, fake.port);
     expect(result).toMatchObject({ outcome: "added", added: ["interface", "resource"] });
     expect(result.ospfAfter).toEqual(["10.69.0.1"]);
     expect(state.interface).toMatch(/interface add/);
@@ -143,13 +136,7 @@ describe("fixDevice against a fake RouterOS", () => {
       interface: "/tool graphing interface add\n",
       resource: "/tool graphing resource add\n",
     });
-    const result = await fixDevice(
-      "127.0.0.1",
-      1001,
-      login,
-      { ...options, apply: true },
-      fake.port,
-    );
+    const result = await fixDevice(target(1001), login, { ...options, apply: true }, fake.port);
     expect(result.outcome).toBe("ok");
     expect(changes()).toEqual([]);
   });
@@ -161,13 +148,7 @@ describe("fixDevice against a fake RouterOS", () => {
       fake.ospfNeighbors = "";
       return "";
     };
-    const result = await fixDevice(
-      "127.0.0.1",
-      1001,
-      login,
-      { ...options, apply: true },
-      fake.port,
-    );
+    const result = await fixDevice(target(1001), login, { ...options, apply: true }, fake.port);
     expect(result.outcome).toBe("reverted");
     expect(result.detail).toMatch(/lost OSPF neighbours 10\.69\.0\.1/);
     expect(state).toEqual({
@@ -184,13 +165,7 @@ describe("fixDevice against a fake RouterOS", () => {
       fake.internet = false;
       return "";
     };
-    const result = await fixDevice(
-      "127.0.0.1",
-      1001,
-      login,
-      { ...options, apply: true },
-      fake.port,
-    );
+    const result = await fixDevice(target(1001), login, { ...options, apply: true }, fake.port);
     expect(result.outcome).toBe("reverted");
     expect(state).toEqual({ interface: "", resource: "" });
   });
@@ -198,18 +173,11 @@ describe("fixDevice against a fake RouterOS", () => {
   it("skips RouterOS 7 unless asked", async () => {
     await router();
     fake.version = "7.18.2 (stable)";
-    const skipped = await fixDevice(
-      "127.0.0.1",
-      1001,
-      login,
-      { ...options, apply: true },
-      fake.port,
-    );
+    const skipped = await fixDevice(target(1001), login, { ...options, apply: true }, fake.port);
     expect(skipped.outcome).toBe("skipped");
     expect(changes()).toEqual([]);
     const added = await fixDevice(
-      "127.0.0.1",
-      1001,
+      target(1001),
       login,
       { ...options, apply: true, rosVersions: [] },
       fake.port,
@@ -220,13 +188,7 @@ describe("fixDevice against a fake RouterOS", () => {
   it("skips a device short on memory", async () => {
     await router();
     fake.freeMemory = "9.5MiB";
-    const result = await fixDevice(
-      "127.0.0.1",
-      1001,
-      login,
-      { ...options, apply: true },
-      fake.port,
-    );
+    const result = await fixDevice(target(1001), login, { ...options, apply: true }, fake.port);
     expect(result).toMatchObject({ outcome: "skipped" });
     expect(result.detail).toMatch(/9\.5MiB free memory/);
     expect(changes()).toEqual([]);
@@ -235,13 +197,7 @@ describe("fixDevice against a fake RouterOS", () => {
   it("skips a device that isn't the expected router", async () => {
     await router();
     fake.identity = "nycmesh-999-omni";
-    const result = await fixDevice(
-      "127.0.0.1",
-      1001,
-      login,
-      { ...options, apply: true },
-      fake.port,
-    );
+    const result = await fixDevice(target(1001), login, { ...options, apply: true }, fake.port);
     expect(result.outcome).toBe("skipped");
     expect(changes()).toEqual([]);
   });
@@ -256,13 +212,7 @@ describe("fixDevice against a fake RouterOS", () => {
       fake.ospfNeighbors = mesh; // the WDS peer flaps away
       return "";
     };
-    const result = await fixDevice(
-      "127.0.0.1",
-      1001,
-      login,
-      { ...options, apply: true },
-      fake.port,
-    );
+    const result = await fixDevice(target(1001), login, { ...options, apply: true }, fake.port);
     expect(result.outcome).toBe("added");
     expect(result.ospfBefore).toEqual(["10.69.0.1"]);
   });
@@ -272,13 +222,7 @@ describe("fixDevice against a fake RouterOS", () => {
     fake.identity = "n";
     fake.replies[GRAPHING_COMMANDS.identityExport] =
       "# 2026-11-11 by RouterOS 7.24.4\n/system identity set name=nycmesh-1001-omni\n";
-    const result = await fixDevice(
-      "127.0.0.1",
-      1001,
-      login,
-      { ...options, apply: false },
-      fake.port,
-    );
+    const result = await fixDevice(target(1001), login, { ...options, apply: false }, fake.port);
     expect(result).toMatchObject({ identity: "nycmesh-1001-omni", outcome: "needs-add" });
   });
 });
@@ -287,8 +231,7 @@ describe("fixDevice on a device that doesn't answer", () => {
   it("reports it as unreachable, not an error", async () => {
     // Nothing listens on port 1: the connection is refused straight away.
     const result = await fixDevice(
-      "127.0.0.1",
-      1001,
+      { nn: 1001, host: "127.0.0.1", identity: "nycmesh-1001-omni", rosVersion: "" },
       { username: "admin", password: "pw" },
       { apply: true, settleSec: 0, rosVersions: [6], minFreeMemoryBytes: 0 },
       1,

@@ -9,15 +9,16 @@
  * RouterOS keep graphs (in RAM, saved to disk every few minutes) and serve
  * them at /graphs on the web UI; routing and forwarding aren't touched.
  *
- * Default is a check that changes nothing. With --apply, each device that
- * needs it gets the missing add(s) (see graphing-ssh.ts), then, like the
- * bridge-filter tool:
+ * Looks at every device in the newest survey inventory (--nn / --host to
+ * narrow). Default is a check that changes nothing. With --apply, each device
+ * that needs it gets the missing add(s) (see graphing-ssh.ts), then
+ * (lib/routeros/fix-runner.ts, as for every fix):
  *   1. the graphing menus are read back: the entries must be there and enabled;
  *   2. a fresh SSH login must work (management still reachable);
  *   3. after --settle seconds (default 60), the device must still have every
  *      non-WDS OSPF neighbour it had in Full before (WDS adjacencies flap on
- *      their own, so they're ignored), and answer pings to 1.1.1.1 if it
- *      did before.
+ *      their own, so they're ignored), and reach the internet (1.1.1.1, else
+ *      8.8.8.8) if it did before.
  * If a check fails, the entries this run added are removed again, and the
  * device is reported as "reverted". The run then starts no more devices
  * (--keep-going to carry on).
@@ -32,42 +33,46 @@
  * --ros 7 or --ros all to widen.
  *
  * Usage (from the repo root, with .env present):
- *   pnpm fix:graphing                                  # check every device in fleet-data
+ *   pnpm fix:graphing                                  # check every device in the inventory
  *   pnpm fix:graphing --nn 1001,6248                   # check some
  *   pnpm fix:graphing --host 10.69.10.1 --apply        # add on one
- *   pnpm fix:graphing --apply --workers 8              # add everywhere it's missing
+ *   pnpm fix:graphing --all --apply --workers 8        # add everywhere it's missing (asks first)
  */
 
-import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
-import { FLEET_DATA_DIR } from "../../lib/data-dir.ts";
-import { formatStamp, writeFileAtomic } from "../../lib/files.ts";
-import { loadFleetConfigs } from "../../lib/fleet-configs.ts";
+import { writeFileAtomic } from "../../lib/files.ts";
+import { failureOutcome, onCtrlC, runDevices } from "../../lib/routeros/cli.ts";
 import {
-  failureOutcome,
-  haltedLine,
-  onCtrlC,
-  runDevices,
-  runExit,
-} from "../../lib/routeros/cli.ts";
-import {
-  fileSafe,
-  looksLikeCommandError,
-  parseKeyValuePrint,
-  parsePing,
-  parseSize,
-  parseTerse,
-} from "../../lib/routeros/parse.ts";
+  CONNECT_TIMEOUT_SEC,
+  FIX_ARG_OPTIONS,
+  type FixResult,
+  type FixTarget,
+  NO_IDENTITY,
+  PRINT_TIMEOUT_SEC,
+  applyAndVerify,
+  confirmAll,
+  finishFixRun,
+  fixArgsHelp,
+  fixOutDir,
+  loadFixTargets,
+  loginFromEnv,
+  nonWdsNeighbours,
+  readDeviceFacts,
+  readFixArgs,
+  wrongDevice,
+} from "../../lib/routeros/fix-runner.ts";
+import { fileSafe, looksLikeCommandError, parseSize } from "../../lib/routeros/parse.ts";
 import type { SshLogin } from "../../lib/routeros/readonly-ssh.ts";
-import { type GraphingCommand, type GraphingSession, openGraphingSession } from "./graphing-ssh.ts";
+import {
+  type GraphingCommand,
+  type GraphingSession,
+  UNDO,
+  openGraphingSession,
+} from "./graphing-ssh.ts";
 
-const CONNECT_TIMEOUT_SEC = 20;
-const PRINT_TIMEOUT_SEC = 30;
-const PING_TIMEOUT_SEC = 20;
-const DEFAULT_SETTLE_SEC = 60;
 const DEFAULT_MIN_FREE_MIB = 16;
 
 // ── Assessment (pure) ─────────────────────────────────────────────────────
@@ -79,10 +84,9 @@ const EXPORT: Record<Kind, GraphingCommand> = {
   interface: "interfaceExport",
   resource: "resourceExport",
 };
-const ADD: Record<Kind, GraphingCommand> = { interface: "addInterface", resource: "addResource" };
-const REMOVE: Record<Kind, GraphingCommand> = {
-  interface: "removeInterface",
-  resource: "removeResource",
+const ADD: Record<Kind, keyof typeof UNDO> = {
+  interface: "addInterface",
+  resource: "addResource",
 };
 
 /**
@@ -151,26 +155,8 @@ export function assess(exports: Record<Kind, string>): Assessment {
     : { verdict: "ok", states, toAdd, detail: describe };
 }
 
-/**
- * Router IDs of the OSPF neighbours in Full, leaving out WDS adjacencies (on the wds bridge, or
- * at a 10.68 address): they come and go on their own, so losing one says nothing about this
- * change. A router that is also a neighbour over mesh still counts through that adjacency.
- */
-export function stableNeighbours(raw: string): string[] {
-  const ids = parseTerse(raw)
-    .filter((n) => /^full$/i.test(n.fields.state ?? ""))
-    .filter((n) => !/^wds/i.test(n.fields.interface ?? ""))
-    .filter((n) => !(n.fields.address ?? "").startsWith("10.68."))
-    .map((n) => n.fields["router-id"] ?? n.fields.address ?? "")
-    .filter(Boolean);
-  return [...new Set(ids)].sort();
-}
-
-/** The name in `/system identity export terse`; null if it isn't there (as the fleet survey does). */
-export function exportedIdentity(raw: string): string | null {
-  const match = /^\/system identity set name=("(?:[^"\\]|\\.)*"|\S+)/m.exec(raw);
-  return match ? match[1].replace(/^"|"$/g, "") : null;
-}
+/** Neighbours that count for the health check: Full, not WDS (lib/routeros/fix-runner.ts). */
+export const stableNeighbours = nonWdsNeighbours;
 
 /** "6.49.19 (long-term)" → 6. */
 export const rosMajor = (version: string) => Number.parseInt(version, 10) || null;
@@ -187,35 +173,25 @@ export type Outcome =
   | "unreachable"
   | "error";
 
-export interface DeviceResult {
-  host: string;
-  nn: number | null;
-  identity: string;
-  version: string;
+export interface DeviceResult extends FixResult {
+  outcome: Outcome;
   board: string;
   freeMemory: string;
-  outcome: Outcome;
-  detail: string;
   states: Record<Kind, KindState> | null;
   added: Kind[];
-  ospfBefore: string[];
-  ospfAfter: string[];
 }
 
 export interface FixOptions {
   apply: boolean;
-  /** Seconds to wait after adding before the OSPF and ping checks. */
+  /** Seconds to wait after adding before the OSPF and internet checks. */
   settleSec: number;
   /** RouterOS major versions to touch; others are skipped. Empty: any. */
   rosVersions: number[];
   minFreeMemoryBytes: number;
-  /** The identity the device should answer with (from the fleet exports); skipped if it differs. */
-  expectedIdentity?: string;
   saveExport?: (when: "before" | "after" | "reverted", text: string) => void;
+  /** Tests only. */
   sleep?: (ms: number) => Promise<void>;
 }
-
-const pingOk = (raw: string) => (parsePing(raw)?.received ?? 0) > 0;
 
 async function readExports(s: GraphingSession): Promise<Record<Kind, string>> {
   return {
@@ -223,21 +199,30 @@ async function readExports(s: GraphingSession): Promise<Record<Kind, string>> {
     resource: await s.run(EXPORT.resource, PRINT_TIMEOUT_SEC),
   };
 }
-const joinExports = (e: Record<Kind, string>) =>
-  `# interface\n${e.interface.trim()}\n# resource\n${e.resource.trim()}\n`;
 
+const joinExports = (e: Record<Kind, string>) =>
+  `# interface
+${e.interface.trim()}
+# resource
+${e.resource.trim()}
+`;
+
+/**
+ * Check, or with --apply add the missing graphing. The checks after the add,
+ * and the undo if one fails, are lib/routeros/fix-runner.ts applyAndVerify's,
+ * leaving WDS adjacencies out of the OSPF check (they flap on their own).
+ */
 export async function fixDevice(
-  host: string,
-  nn: number | null,
+  target: FixTarget,
   login: SshLogin,
   options: FixOptions,
   /** Tests only. */
   port = 22,
 ): Promise<DeviceResult> {
   const result: DeviceResult = {
-    host,
-    nn,
-    identity: "",
+    host: target.host,
+    nn: target.nn,
+    identity: target.identity,
     version: "",
     board: "",
     freeMemory: "",
@@ -248,32 +233,29 @@ export async function fixDevice(
     ospfBefore: [],
     ospfAfter: [],
   };
-  const sleep = options.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  const open = () => openGraphingSession(target.host, login, CONNECT_TIMEOUT_SEC, port);
   let session: GraphingSession | null = null;
-  let check: GraphingSession | null = null;
   let connected = false;
   try {
-    session = await openGraphingSession(host, login, CONNECT_TIMEOUT_SEC, port);
+    session = await open();
     connected = true;
     const s = session;
-    result.identity =
-      exportedIdentity(await s.run("identityExport", PRINT_TIMEOUT_SEC)) ??
-      parseKeyValuePrint(await s.run("identity", PRINT_TIMEOUT_SEC)).name ??
-      "";
-    const resource = parseKeyValuePrint(await s.run("resource", PRINT_TIMEOUT_SEC));
-    result.version = resource.version ?? "";
-    result.board = resource["board-name"] ?? "";
-    result.freeMemory = resource["free-memory"] ?? "";
-    if (!resource.version || !resource["board-name"]) {
+    const facts = await readDeviceFacts(s);
+    result.version = facts.version;
+    result.board = facts.board;
+    result.freeMemory = facts.freeMemory;
+    if (!facts.version || !facts.board) {
       result.outcome = "skipped";
       result.detail = "not RouterOS (no version / board-name in /system resource print)";
       return result;
     }
-    if (options.expectedIdentity && result.identity !== options.expectedIdentity) {
+    const wrong = wrongDevice(target.identity, facts.identity);
+    if (wrong) {
       result.outcome = "skipped";
-      result.detail = `${result.identity || "a device with no identity"} answers, not ${options.expectedIdentity}`;
+      result.detail = wrong;
       return result;
     }
+    result.identity = facts.identity;
 
     const before = await readExports(s);
     options.saveExport?.("before", joinExports(before));
@@ -289,302 +271,177 @@ export async function fixDevice(
       result.detail = `${assessment.detail}; RouterOS ${result.version}, not in --ros`;
       return result;
     }
-    const free = parseSize(resource["free-memory"]);
+    const free = parseSize(facts.freeMemory);
     if (free === null || free < options.minFreeMemoryBytes) {
       result.outcome = "skipped";
-      result.detail = `${assessment.detail}; only ${result.freeMemory || "unknown"} free memory`;
+      result.detail = `${assessment.detail}; only ${facts.freeMemory || "unknown"} free memory`;
       return result;
     }
     if (!options.apply) return result;
-
-    result.ospfBefore = stableNeighbours(await s.run("ospfNeighbors", PRINT_TIMEOUT_SEC));
-    const pingedBefore = pingOk(await s.run("ping", PING_TIMEOUT_SEC));
-
-    // Add, then read back. RouterOS prints nothing but the new item's id (or nothing) when an
-    // add works; anything else is kept for the report.
-    const replies: string[] = [];
-    for (const kind of assessment.toAdd) {
-      const reply = (await s.run(ADD[kind], PRINT_TIMEOUT_SEC)).trim();
-      if (reply && !/^\*?[0-9A-F]+$/i.test(reply)) {
-        replies.push(`${kind}: ${reply.replace(/\s+/g, " ")}`);
-      }
-      result.added.push(kind);
-    }
-    const after = await readExports(s);
-    options.saveExport?.("after", joinExports(after));
-    const readBack = assess(after);
-    const problems: string[] = [];
-    const missing = assessment.toAdd.filter((k) => readBack.states[k] !== "all");
-    if (missing.length > 0) {
-      problems.push(
-        `${missing.join(", ")} graphing not there after the add${replies.length > 0 ? ` (RouterOS said: ${replies.join(" | ")})` : " (RouterOS said nothing)"}`,
-      );
-    }
-
-    // Management: a fresh login.
-    if (problems.length === 0) {
-      try {
-        check = await openGraphingSession(host, login, CONNECT_TIMEOUT_SEC, port);
-        await check.run("identity", PRINT_TIMEOUT_SEC);
-      } catch (error) {
-        problems.push(
-          `a fresh SSH login failed (${error instanceof Error ? error.message : error})`,
-        );
-      }
-    }
-
-    // Routing and internet, after a while.
-    if (problems.length === 0) {
-      await sleep(options.settleSec * 1000);
-      const live = check ?? s;
-      result.ospfAfter = stableNeighbours(await live.run("ospfNeighbors", PRINT_TIMEOUT_SEC));
-      const lost = result.ospfBefore.filter((id) => !result.ospfAfter.includes(id));
-      if (lost.length > 0) problems.push(`lost OSPF neighbours ${lost.join(", ")}`);
-      if (pingedBefore && !pingOk(await live.run("ping", PING_TIMEOUT_SEC))) {
-        problems.push("pings to 1.1.1.1 stopped answering");
-      }
-    }
-
-    if (problems.length === 0) {
-      result.outcome = "added";
-      result.detail = `added ${result.added.join(", ")}; still has its ${result.ospfBefore.length} non-WDS OSPF neighbours`;
+    if (!target.identity) {
+      result.outcome = "skipped";
+      result.detail = `${assessment.detail}; ${NO_IDENTITY}`;
       return result;
     }
 
-    // Undo exactly what this run added (those menus were empty before; see graphing-ssh.ts).
-    const undo = check ?? s;
-    for (const kind of result.added) await undo.run(REMOVE[kind], PRINT_TIMEOUT_SEC);
-    const reverted = await readExports(undo);
-    options.saveExport?.("reverted", joinExports(reverted));
-    const revertedStates = assess(reverted).states;
-    const stillThere = result.added.filter((k) => revertedStates[k] !== "absent");
-    result.outcome = stillThere.length === 0 ? "reverted" : "error";
-    const undone =
-      stillThere.length === 0
-        ? `removed ${result.added.join(", ")} graphing again`
-        : `tried to remove ${result.added.join(", ")} graphing again, but ${stillThere.join(", ")} is still there; look at it by hand`;
-    result.detail = `${problems.join("; ")}: ${undone}`;
+    const change = await applyAndVerify({
+      session: s,
+      reopen: open,
+      settleSec: options.settleSec,
+      sleep: options.sleep,
+      ospfIds: nonWdsNeighbours,
+      steps: {
+        apply: async (x) => {
+          // RouterOS prints nothing but the new item's id (or nothing) when an add works;
+          // anything else is kept for the report.
+          const replies: string[] = [];
+          for (const kind of assessment.toAdd) {
+            const reply = (await x.run(ADD[kind], PRINT_TIMEOUT_SEC)).trim();
+            if (reply && !/^\*?[0-9A-F]+$/i.test(reply)) {
+              replies.push(`${kind}: ${reply.replace(/\s+/g, " ")}`);
+            }
+            result.added.push(kind);
+          }
+          const after = await readExports(x);
+          options.saveExport?.("after", joinExports(after));
+          const states = assess(after).states;
+          const missing = assessment.toAdd.filter((k) => states[k] !== "all");
+          return missing.length === 0
+            ? []
+            : [
+                `${missing.join(", ")} graphing not there after the add${replies.length > 0 ? ` (RouterOS said: ${replies.join(" | ")})` : " (RouterOS said nothing)"}`,
+              ];
+        },
+        changed: () => result.added.length > 0,
+        // Those menus were empty before, so `remove [find]` takes just what this run added.
+        undo: async (x) => {
+          for (const kind of result.added) await x.run(UNDO[ADD[kind]], PRINT_TIMEOUT_SEC);
+          const reverted = await readExports(x);
+          options.saveExport?.("reverted", joinExports(reverted));
+          const states = assess(reverted).states;
+          return result.added.every((k) => states[k] === "absent");
+        },
+      },
+    });
+    result.ospfBefore = change.ospfBefore;
+    result.ospfAfter = change.ospfAfter;
+    if (change.outcome === "changed") {
+      result.outcome = "added";
+      result.detail = `added ${result.added.join(", ")}; still has its ${change.ospfBefore.length} non-WDS OSPF neighbours`;
+    } else {
+      result.outcome = change.outcome;
+      result.detail = `${change.problems.join("; ")}: ${change.undo === "undone" ? `removed ${result.added.join(", ")} graphing again` : change.undo}`;
+    }
     return result;
   } catch (error) {
     result.outcome = failureOutcome(connected);
-    result.detail = `${error instanceof Error ? error.message : String(error)}${
-      result.added.length > 0
-        ? ` (after adding ${result.added.join(", ")}; look at it by hand)`
-        : ""
-    }`;
+    result.detail = error instanceof Error ? error.message : String(error);
     return result;
   } finally {
     session?.close();
-    check?.close();
   }
 }
 
 // ── CLI ───────────────────────────────────────────────────────────────────
 
+const DEFAULT_WORKERS = 4;
+
 const HELP = `Check (default) or, with --apply, add the standard /tool graphing interface and
-resource entries where a device has none.
+resource entries where those menus are empty. Looks at every device in the inventory.
 
 Options:
-  --nn 1001,6248  --host 10.69.10.1   only these (default: every device in the saved exports in data/)
-  --apply                     add them (default: check only, changes nothing)
-  --ros 6 | 7 | all           RouterOS versions to add on (default 6; checked live)
-  --workers <n>               devices at a time (default 4)
-  --settle <seconds>          wait before checking OSPF and ping after adding (default ${DEFAULT_SETTLE_SEC})
-  --keep-going                with --apply, carry on after a device is reverted or errors (default: stop)
+${fixArgsHelp(DEFAULT_WORKERS)}
+  --ros 6 | 7 | 6,7 | all     RouterOS versions to touch (default 6; checked live on each device)
   --min-free-memory <MiB>     skip devices with less free memory (default ${DEFAULT_MIN_FREE_MIB})`;
 
-interface Target {
-  nn: number | null;
-  host: string;
-  identity: string;
-  /** RouterOS major version in the newest export; null if unknown. */
-  exportedRos: number | null;
-}
-
-/** Every device with an export in fleet-data (newest per host), with its identity and version. */
-function knownDevices(): Target[] {
-  const devices: Target[] = [];
-  for (const device of loadFleetConfigs(FLEET_DATA_DIR)?.devices ?? []) {
-    const text = readFileSync(device.file, "utf8");
-    const version = /^# .* by RouterOS (\S+)/m.exec(text);
-    devices.push({
-      nn: device.nn,
-      host: device.host,
-      identity: exportedIdentity(text) ?? "",
-      exportedRos: version ? rosMajor(version[1]) : null,
-    });
-  }
-  return devices;
-}
-
-const list = (value: string | undefined) =>
-  (value ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-
 async function main(): Promise<void> {
-  const { values: args } = parseArgs({
+  const { values } = parseArgs({
     options: {
-      nn: { type: "string" },
-      host: { type: "string" },
-      apply: { type: "boolean", default: false },
+      ...FIX_ARG_OPTIONS,
       ros: { type: "string", default: "6" },
-      workers: { type: "string", default: "4" },
-      settle: { type: "string" },
-      "keep-going": { type: "boolean", default: false },
       "min-free-memory": { type: "string" },
-      help: { type: "boolean", short: "h", default: false },
-    } as const,
+    },
   });
-  if (args.help) {
+  if (values.help) {
     console.log(HELP);
     return;
   }
-  const rosVersions = args.ros === "all" ? [] : list(args.ros).map((v) => Number.parseInt(v, 10));
+  const args = readFixArgs(values, DEFAULT_WORKERS);
+  const rosVersions =
+    values.ros === "all" ? [] : values.ros.split(",").map((v) => Number.parseInt(v.trim(), 10));
   if (rosVersions.some((v) => !Number.isFinite(v))) throw new Error("--ros takes 6, 7, 6,7 or all");
-  const settleSec = Number.parseInt(args.settle ?? "", 10);
-  const minFreeMiB = Number.parseFloat(args["min-free-memory"] ?? "");
+  const minFreeMiB = Number.parseFloat(values["min-free-memory"] ?? "");
 
-  const nns = list(args.nn).map((n) => Number.parseInt(n, 10));
-  const hosts = list(args.host);
-  const known = knownDevices();
-  const byHost = new Map(known.map((d) => [d.host, d]));
-  const selected = known.filter(
-    (d) =>
-      (nns.length === 0 && hosts.length === 0) ||
-      nns.includes(d.nn as number) ||
-      hosts.includes(d.host),
-  );
-  // Leave out devices whose newest export is on another RouterOS version, so a --ros 7 run
-  // doesn't log in to every v6 device just to skip it. Unknown versions are kept; the live
-  // version check in fixDevice still applies to everything that's contacted.
-  const otherVersion = (d: Target) =>
-    rosVersions.length > 0 && d.exportedRos !== null && !rosVersions.includes(d.exportedRos);
-  const leftOut = selected.filter(otherVersion).length;
-  const targets: Target[] = [
-    ...selected.filter((d) => !otherVersion(d)),
-    // Hosts asked for by address that have no export: no identity or version to go on.
-    ...hosts
-      .filter((h) => !byHost.has(h))
-      .map((host) => ({ nn: null, host, identity: "", exportedRos: null })),
-  ].sort((a, b) => (a.nn ?? 0) - (b.nn ?? 0) || a.host.localeCompare(b.host));
-  if (leftOut > 0) {
-    console.log(`Left out ${leftOut} devices whose newest export isn't RouterOS ${args.ros}`);
-  }
-  if (targets.length === 0) throw new Error("No devices match --nn/--host/--ros in fleet-data");
+  // Leave out devices the survey saw on another RouterOS version, so a --ros 7 run doesn't log in
+  // to every v6 device just to skip it. Unknown versions are kept; the live check still applies.
+  const { inventoryFile, targets } = loadFixTargets(args, (d) => {
+    const major = rosMajor(d.rosVersion ?? "");
+    return rosVersions.length === 0 || major === null || rosVersions.includes(major);
+  });
+  if (targets.length === 0) throw new Error(`No devices match in ${inventoryFile}`);
+  const login = loginFromEnv();
+  if (args.all && args.apply && !(await confirmAll(targets.length)))
+    throw new Error("Not confirmed; nothing changed");
 
-  try {
-    process.loadEnvFile(".env");
-  } catch {
-    // No .env; rely on the shell environment.
-  }
-  const username = process.env.MIKROTIK_SSH_USER;
-  const password = process.env.MIKROTIK_SSH_PASSWORD;
-  if (!username || !password)
-    throw new Error("MIKROTIK_SSH_USER and MIKROTIK_SSH_PASSWORD are required");
-
-  const outDir = path.join(
-    FLEET_DATA_DIR,
-    `graphing-${formatStamp(new Date())}${args.apply ? "-apply" : "-check"}`,
-  );
-  mkdirSync(outDir, { recursive: true });
+  const outDir = fixOutDir("graphing", args.apply);
+  console.log(`Inventory: ${inventoryFile}`);
   console.log(
-    `${args.apply ? "Adding graphing where it's missing on" : "Checking (no changes)"} ${targets.length} devices (RouterOS ${args.ros}), ${args.workers} at a time\n`,
+    `${args.apply ? "Adding graphing where it's missing on" : "Checking (no changes)"} ${targets.length} devices (RouterOS ${values.ros}), ${args.workers} at a time\n`,
   );
   const stopping = onCtrlC({
     stop: "Finishing the devices in progress, then stopping. (Press Ctrl-C again to quit now.)",
     quit: "Quitting now. Check the devices in progress by hand.",
   });
-
   const options: FixOptions = {
     apply: args.apply,
-    settleSec: Number.isFinite(settleSec) && settleSec >= 0 ? settleSec : DEFAULT_SETTLE_SEC,
+    settleSec: args.settleSec,
     rosVersions,
     minFreeMemoryBytes:
       (Number.isFinite(minFreeMiB) && minFreeMiB >= 0 ? minFreeMiB : DEFAULT_MIN_FREE_MIB) *
       1024 ** 2,
   };
-  const halt = args.apply && !args["keep-going"];
-  const { results, notStarted, firstFailure } = await runDevices(
+  const run = await runDevices(
     targets,
-    { workers: Number.parseInt(args.workers, 10) || 4, haltOnFailure: halt, stopping },
+    { workers: args.workers, haltOnFailure: args.apply && !args.keepGoing, stopping },
     (target) => {
       const base = `${target.nn ?? "x"}-${fileSafe(target.host)}`;
-      return fixDevice(
-        target.host,
-        target.nn,
-        { username, password },
-        {
-          ...options,
-          expectedIdentity: target.identity || undefined,
-          saveExport: (when, text) =>
-            writeFileAtomic(path.join(outDir, `${base}-graphing-${when}.rsc`), text),
-        },
-      );
+      return fixDevice(target, login, {
+        ...options,
+        saveExport: (when, text) =>
+          writeFileAtomic(path.join(outDir, `${base}-graphing-${when}.rsc`), text),
+      });
     },
-    (result) =>
+    (r) =>
       console.log(
-        `  ${result.outcome.padEnd(14)} NN ${String(result.nn ?? "?").padEnd(5)} ${result.host.padEnd(15)} ${result.identity.padEnd(28)} ${result.version.padEnd(20)} ${result.detail}`,
+        `  ${r.outcome.padEnd(14)} NN ${String(r.nn ?? "?").padEnd(5)} ${r.host.padEnd(15)} ${r.identity.padEnd(28)} ${r.version.padEnd(20)} ${r.detail}`,
       ),
   );
-
-  results.sort((a, b) => (a.nn ?? 0) - (b.nn ?? 0) || a.host.localeCompare(b.host));
-  writeFileAtomic(
-    path.join(outDir, "results.json"),
-    `${JSON.stringify({ apply: args.apply, ros: args.ros, notStarted, results }, null, 2)}\n`,
-  );
-  const quote = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
-  writeFileAtomic(
-    path.join(outDir, "results.csv"),
-    `${[
-      "outcome,nn,host,identity,version,board,free_memory,interface,resource,added,ospf_before,ospf_after,detail",
-      ...results.map((r) =>
-        [
-          r.outcome,
-          r.nn ?? "",
-          r.host,
-          r.identity,
-          r.version,
-          r.board,
-          r.freeMemory,
-          r.states?.interface ?? "",
-          r.states?.resource ?? "",
-          r.added.join(" "),
-          r.ospfBefore.length,
-          r.ospfAfter.length,
-          r.detail,
-        ]
-          .map((v) => quote(String(v)))
-          .join(","),
-      ),
-    ].join("\n")}\n`,
-  );
-
-  const count = (o: Outcome) => results.filter((r) => r.outcome === o).length;
-  console.log(
-    `\n  ok ${count("ok")}   ${args.apply ? `added ${count("added")}   reverted ${count("reverted")}` : `needs adding ${count("needs-add")}`}   needs a person ${count("needs-a-person")}   skipped ${count("skipped")}   unreachable ${count("unreachable")}   error ${count("error")}`,
-  );
-  if (!args.apply && count("needs-add")) {
-    const need = results.filter((r) => r.outcome === "needs-add").map((r) => r.host);
-    console.log(
-      `To add it on these: pnpm fix:graphing --apply --ros ${args.ros} --host ${need.join(",")}`,
-    );
-  }
-  if (halt && firstFailure) console.log(`\n${haltedLine(firstFailure, notStarted)}\n`);
-  else if (stopping()) console.log("Stopped (Ctrl-C) before every device was done.");
-  console.log(`Wrote ${outDir} (graphing exports before/after each device are kept there)`);
-  const exit = runExit(
-    {
-      reverted: count("reverted"),
-      error: count("error"),
-      unreachable: count("unreachable"),
-      needsAPerson: count("needs-a-person"),
-    },
-    path.join(outDir, "results.csv"),
-  );
-  console.log(exit.line);
-  process.exitCode = exit.code;
+  process.exitCode = finishFixRun({
+    outDir,
+    meta: { inventory: inventoryFile, ros: values.ros },
+    args,
+    ...run,
+    stoppedByCtrlC: stopping(),
+    extraColumns: [
+      ["board", (r) => r.board],
+      ["free_memory", (r) => r.freeMemory],
+      ["interface", (r) => r.states?.interface ?? ""],
+      ["resource", (r) => r.states?.resource ?? ""],
+      ["added", (r) => r.added.join(" ")],
+    ],
+    outcomes: [
+      "ok",
+      "needs-add",
+      "added",
+      "reverted",
+      "needs-a-person",
+      "skipped",
+      "unreachable",
+      "error",
+    ],
+    needs: { outcome: "needs-add", command: `pnpm fix:graphing --ros ${values.ros}` },
+    kept: "graphing exports before/after each device",
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { InventoryDevice } from "../../lib/inventory.ts";
 import { FakeRouterOs } from "../../lib/routeros/fake-routeros.ts";
 import { ACCEPT_COMMENT, FIREWALL_COMMANDS } from "./firewall-ssh.ts";
-import { addedInPlace, assess, fixDevice, inputRules, selectTargets } from "./meshaddr-accept.ts";
+import { addedInPlace, assess, fixDevice, inputRules, mayBeV7 } from "./meshaddr-accept.ts";
 
 const MESH_LIST = [
   "/ip firewall address-list add address=10.0.0.0/8 list=meshaddr",
@@ -120,30 +120,19 @@ describe("assess", () => {
   });
 });
 
-describe("selectTargets", () => {
-  const device = (nn: number, host: string, rosVersion: string, ok = true): InventoryDevice => ({
-    nn,
-    host,
+describe("mayBeV7", () => {
+  const device = (rosVersion: string, ok = true): InventoryDevice => ({
+    nn: 1,
+    host: "10.69.0.1",
     kind: "router",
     ok,
-    identity: `nycmesh-${nn}`,
     ...(rosVersion ? { rosVersion } : {}),
   });
-  const devices = [
-    device(527, "10.69.5.27", "7.22.1 (stable)"),
-    device(4666, "10.69.46.66", "6.49.18 (long-term)"),
-    device(254, "10.69.2.154", "", false), // not reached by the survey
-    device(820, "10.96.205.57", "6.49.18 (long-term)"),
-    device(527, "10.69.5.27", "7.22.1 (stable)"), // listed twice
-  ];
 
-  it("takes the devices that may be on v7, once each", () => {
-    expect(selectTargets(devices, [], [])).toEqual([
-      { nn: 254, host: "10.69.2.154", identity: "nycmesh-254" },
-      { nn: 527, host: "10.69.5.27", identity: "nycmesh-527" },
-    ]);
-    expect(selectTargets(devices, [527], []).map((d) => d.nn)).toEqual([527]);
-    expect(selectTargets(devices, [], ["10.69.2.154"]).map((d) => d.nn)).toEqual([254]);
+  it("takes devices on v7 and ones the survey didn't reach, not v6", () => {
+    expect(mayBeV7(device("7.22.1 (stable)"))).toBe(true);
+    expect(mayBeV7(device("", false))).toBe(true);
+    expect(mayBeV7(device("6.49.18 (long-term)"))).toBe(false);
   });
 });
 
@@ -151,7 +140,7 @@ describe("fixDevice against a fake RouterOS", () => {
   let fake: FakeRouterOs;
   afterEach(() => fake.close());
   const login = { username: "admin", password: "pw" };
-  const nn527 = { nn: 527, host: "127.0.0.1", identity: "nycmesh-527-core" };
+  const nn527 = { nn: 527, host: "127.0.0.1", identity: "nycmesh-527-core", rosVersion: "" };
   const check = { apply: false, settleSec: 0, sleep: async () => {} };
   const apply = { ...check, apply: true };
 
@@ -299,7 +288,7 @@ describe("fixDevice against a fake RouterOS", () => {
     const result = await fixDevice(nn527, login, apply, fake.port);
     expect(result).toMatchObject({
       outcome: "error",
-      detail: expect.stringContaining("still there; look at it by hand"),
+      detail: expect.stringContaining("the undo didn't take; look at it by hand"),
     });
   });
 
@@ -312,6 +301,18 @@ describe("fixDevice against a fake RouterOS", () => {
     });
     expect(state.added).toBe(false);
     expect(changes()).toEqual([]);
+  });
+
+  it("checks, but never changes, a device the inventory has no identity for", async () => {
+    const state = await v7(NN527);
+    const unknown = { ...nn527, identity: "" };
+    expect((await fixDevice(unknown, login, check, fake.port)).outcome).toBe("needs-rule");
+    const result = await fixDevice(unknown, login, apply, fake.port);
+    expect(result).toMatchObject({
+      outcome: "skipped",
+      detail: expect.stringMatching(/no identity in the inventory/),
+    });
+    expect(state.added).toBe(false);
   });
 
   it("skips a v6 device and a different device at the address", async () => {
@@ -331,7 +332,7 @@ describe("fixDevice on a device that doesn't answer", () => {
   it("reports it as unreachable, not an error", async () => {
     // Nothing listens on port 1: the connection is refused straight away.
     const result = await fixDevice(
-      { nn: 527, host: "127.0.0.1", identity: "nycmesh-527-core" },
+      { nn: 527, host: "127.0.0.1", identity: "nycmesh-527-core", rosVersion: "" },
       { username: "admin", password: "pw" },
       { apply: true, settleSec: 0 },
       1,

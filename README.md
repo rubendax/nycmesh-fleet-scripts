@@ -21,7 +21,8 @@ lib/                  shared code: OSPF model, LSDB source, inventory, MeshDB / 
 survey/  audit/  upgrade/  fixes/<tool>/      the tools
 ```
 
-Three rules, checked by [`layout.test.ts`](layout.test.ts):
+Three rules, checked by [`layout.test.ts`](layout.test.ts) (and, for the fixes, the shared safety pattern by
+[`fix-contract.test.ts`](fix-contract.test.ts)):
 
 1. `lib/` imports only `lib/`.
 2. A tool imports only its own folder and `lib/`, never another tool. Any tool can be read, shared or removed
@@ -127,8 +128,8 @@ put into a command, and each module checks the exact string again before sending
 | [`upgrade/staging-ssh.ts`](upgrade/staging-ssh.ts) | prints; list, upload, read back or delete `routeros-<arch>-<version>.npk` or a separate `<name>-<version>-<arch>.npk` (never a bundled one such as `wireless-…`) |
 | [`upgrade/upgrade-ssh.ts`](upgrade/upgrade-ssh.ts) | prints (including `/ip neighbor print` on a device's neighbours), pings, `/export`, `/system backup save` (one fixed name), `/system reboot`. The only module that can reboot |
 | [`fixes/meshaddr-accept/firewall-ssh.ts`](fixes/meshaddr-accept/firewall-ssh.ts) | prints, exports, pings; with `--apply`, one `/ip firewall filter add` of the meshaddr accept rule (and, to undo, its removal by its comment) |
-| [`fixes/bridge-filters/bridge-filter-ssh.ts`](fixes/bridge-filters/bridge-filter-ssh.ts) | prints, exports, a ping; with `--apply`, enable (and, to undo, disable) the three standard bridge filter rules |
-| [`fixes/graphing/graphing-ssh.ts`](fixes/graphing/graphing-ssh.ts) | prints, exports, a ping; with `--apply`, the two bare `/tool graphing … add`s (and, to undo, their removal) |
+| [`fixes/bridge-filters/bridge-filter-ssh.ts`](fixes/bridge-filters/bridge-filter-ssh.ts) | prints, exports, pings; with `--apply`, enable (and, to undo, disable) the three standard bridge filter rules |
+| [`fixes/graphing/graphing-ssh.ts`](fixes/graphing/graphing-ssh.ts) | prints, exports, pings; with `--apply`, the two bare `/tool graphing … add`s (and, to undo, their removal) |
 
 [`lib/routeros/ssh-common.ts`](lib/routeros/ssh-common.ts) is the shared connection code; it decides nothing
 about what is sent.

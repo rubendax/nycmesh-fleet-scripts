@@ -2,7 +2,10 @@
  * Device access for the meshaddr accept-rule tool (pnpm fix:meshaddr-accept),
  * which prepares RouterOS 7 devices for their upgrade. It can send only the
  * fixed commands in FIREWALL_COMMANDS, by key:
- * - prints, exports and 3-packet pings, which change nothing;
+ * - the standard read-only commands every fix holds (lib/routeros/fix-runner.ts
+ *   HEALTH_COMMANDS: identity, resource, OSPF neighbours, a 3-packet ping to
+ *   1.1.1.1 and to 8.8.8.8), which change nothing;
+ * - the firewall and address-list exports, which change nothing;
  * - `addAccept`, only with --apply: adds one input rule accepting
  *   src-address-list=meshaddr, placed directly above the enabled
  *   `drop src-address-list=!meshaddr` input rule. An accept rule can't cut
@@ -28,6 +31,7 @@ export const ACCEPT_COMMENT = "accept meshaddr (added before the v7 upgrade)";
 
 export const FIREWALL_COMMANDS = {
   identity: "/system identity print",
+  identityExport: "/system identity export terse",
   resource: "/system resource print",
   /** Exports, not `print terse`: print leaves values with spaces unquoted. Static rules, in order. */
   filterExport: "/ip firewall filter export terse",
@@ -40,6 +44,13 @@ export const FIREWALL_COMMANDS = {
 } as const;
 
 export type FirewallCommand = keyof typeof FIREWALL_COMMANDS;
+
+/** Every command that changes the device, and the one that undoes it (fix-contract.test.ts checks). */
+export const UNDO = { addAccept: "removeAccept" } as const satisfies Partial<
+  Record<FirewallCommand, FirewallCommand>
+>;
+
+export { FIREWALL_COMMANDS as COMMANDS };
 
 const ALLOWED = new Set<string>(Object.values(FIREWALL_COMMANDS));
 

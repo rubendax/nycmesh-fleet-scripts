@@ -1,8 +1,10 @@
 /**
  * Device access for the bridge-filter tool (pnpm fix:bridge-filters). It can
  * send only the fixed commands in BRIDGE_FILTER_COMMANDS, by key:
- * - prints, an export of the bridge filters, and a 3-packet ping, which
- *   change nothing;
+ * - the standard read-only commands every fix holds (lib/routeros/fix-runner.ts
+ *   HEALTH_COMMANDS: identity, resource, OSPF neighbours, a 3-packet ping to
+ *   1.1.1.1 and to 8.8.8.8), which change nothing;
+ * - an export of the bridge filters, which changes nothing;
  * - `enable*`, only with --apply: enables the standard isolation rule that is
  *   already there but disabled (`drop chain=forward in-bridge=mesh`,
  *   `in-bridge=wds`, or `in-interface=wlan2`). Nothing is added, removed or
@@ -36,11 +38,13 @@ const FIND = {
 
 export const BRIDGE_FILTER_COMMANDS = {
   identity: "/system identity print",
+  identityExport: "/system identity export terse",
   resource: "/system resource print",
   /** Static rules, in order; values with spaces stay quoted. */
   filterExport: "/interface bridge filter export terse",
   ospfNeighbors: "/routing ospf neighbor print terse",
   ping: "/ping 1.1.1.1 count=3",
+  pingFallback: "/ping 8.8.8.8 count=3",
   enableMesh: `/interface bridge filter enable [find where ${FIND.mesh} and disabled]`,
   enableWds: `/interface bridge filter enable [find where ${FIND.wds} and disabled]`,
   enableGuest: `/interface bridge filter enable [find where ${FIND.guest} and disabled]`,
@@ -50,6 +54,15 @@ export const BRIDGE_FILTER_COMMANDS = {
 } as const;
 
 export type BridgeFilterCommand = keyof typeof BRIDGE_FILTER_COMMANDS;
+
+/** Every command that changes the device, and the one that undoes it (fix-contract.test.ts checks). */
+export const UNDO = {
+  enableMesh: "disableMesh",
+  enableWds: "disableWds",
+  enableGuest: "disableGuest",
+} as const satisfies Partial<Record<BridgeFilterCommand, BridgeFilterCommand>>;
+
+export { BRIDGE_FILTER_COMMANDS as COMMANDS };
 
 const ALLOWED = new Set<string>(Object.values(BRIDGE_FILTER_COMMANDS));
 

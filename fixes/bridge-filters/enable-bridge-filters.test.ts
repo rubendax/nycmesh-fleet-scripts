@@ -81,7 +81,13 @@ describe("fixDevice against a fake RouterOS", () => {
   let fake: FakeRouterOs;
   afterEach(() => fake.close());
   const login = { username: "admin", password: "pw" };
-  const options = { settleSec: 0, expectedIdentity: "nycmesh-206-omni", sleep: async () => {} };
+  const options = { settleSec: 0, sleep: async () => {} };
+  const target = (nn: number) => ({
+    nn,
+    host: "127.0.0.1",
+    identity: "nycmesh-206-omni",
+    rosVersion: "",
+  });
 
   /** A router whose filter export follows the enable/disable commands. */
   async function router(off: { mesh?: boolean; wds?: boolean; guest?: boolean }) {
@@ -110,22 +116,15 @@ describe("fixDevice against a fake RouterOS", () => {
 
   it("checks without changing anything", async () => {
     await router({ mesh: true, wds: true, guest: true });
-    const result = await fixDevice(
-      "127.0.0.1",
-      206,
-      login,
-      { ...options, apply: false },
-      fake.port,
-    );
+    const result = await fixDevice(target(206), login, { ...options, apply: false }, fake.port);
     expect(result).toMatchObject({ outcome: "needs-enable", enabled: [] });
-    expect(result.ospfBefore).toEqual(["10.69.0.1"]);
     expect(changes()).toEqual([]);
     sentOnlyKnown();
   });
 
   it("enables the disabled rules and confirms the router kept its neighbours", async () => {
     const state = await router({ mesh: true, wds: true, guest: true });
-    const result = await fixDevice("127.0.0.1", 206, login, { ...options, apply: true }, fake.port);
+    const result = await fixDevice(target(206), login, { ...options, apply: true }, fake.port);
     expect(result).toMatchObject({ outcome: "enabled", enabled: ["mesh", "wds", "guest"] });
     expect(result.ospfAfter).toEqual(["10.69.0.1"]);
     expect(state).toEqual({ mesh: false, wds: false, guest: false });
@@ -139,7 +138,7 @@ describe("fixDevice against a fake RouterOS", () => {
 
   it("only enables the mesh rule where that's the only one off", async () => {
     await router({ mesh: true });
-    const result = await fixDevice("127.0.0.1", 358, login, { ...options, apply: true }, fake.port);
+    const result = await fixDevice(target(358), login, { ...options, apply: true }, fake.port);
     expect(result).toMatchObject({ outcome: "enabled", enabled: ["mesh"] });
     expect(changes()).toEqual([BRIDGE_FILTER_COMMANDS.enableMesh]);
   });
@@ -151,7 +150,7 @@ describe("fixDevice against a fake RouterOS", () => {
       fake.ospfNeighbors = ""; // the neighbour goes away
       return "";
     };
-    const result = await fixDevice("127.0.0.1", 206, login, { ...options, apply: true }, fake.port);
+    const result = await fixDevice(target(206), login, { ...options, apply: true }, fake.port);
     expect(result.outcome).toBe("reverted");
     expect(result.detail).toMatch(/lost OSPF neighbours 10\.69\.0\.1/);
     expect(state).toEqual({ mesh: true, wds: true });
@@ -170,7 +169,7 @@ describe("fixDevice against a fake RouterOS", () => {
       fake.internet = false;
       return "";
     };
-    const result = await fixDevice("127.0.0.1", 358, login, { ...options, apply: true }, fake.port);
+    const result = await fixDevice(target(358), login, { ...options, apply: true }, fake.port);
     expect(result.outcome).toBe("reverted");
     expect(state.mesh).toBe(true);
   });
@@ -178,7 +177,7 @@ describe("fixDevice against a fake RouterOS", () => {
   it("skips a device that isn't the expected router", async () => {
     await router({ mesh: true });
     fake.identity = "nycmesh-999-omni";
-    const result = await fixDevice("127.0.0.1", 206, login, { ...options, apply: true }, fake.port);
+    const result = await fixDevice(target(206), login, { ...options, apply: true }, fake.port);
     expect(result.outcome).toBe("skipped");
     expect(changes()).toEqual([]);
   });
@@ -188,7 +187,7 @@ describe("fixDevice against a fake RouterOS", () => {
     fake.replies[BRIDGE_FILTER_COMMANDS.filterExport] =
       `${filters({ mesh: true })}\n/interface bridge filter add action=drop chain=forward disabled=yes in-bridge=mesh src-mac-address=00:11:22:33:44:55/FF:FF:FF:FF:FF:FF`;
     await fake.listen();
-    const result = await fixDevice("127.0.0.1", 206, login, { ...options, apply: true }, fake.port);
+    const result = await fixDevice(target(206), login, { ...options, apply: true }, fake.port);
     expect(result.outcome).toBe("needs-a-person");
     expect(changes()).toEqual([]);
   });
@@ -198,8 +197,7 @@ describe("fixDevice on a device that doesn't answer", () => {
   it("reports it as unreachable, not an error", async () => {
     // Nothing listens on port 1: the connection is refused straight away.
     const result = await fixDevice(
-      "127.0.0.1",
-      206,
+      { nn: 206, host: "127.0.0.1", identity: "nycmesh-206-omni", rosVersion: "" },
       { username: "admin", password: "pw" },
       { apply: true, settleSec: 0 },
       1,

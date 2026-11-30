@@ -1,8 +1,10 @@
 /**
  * Device access for the graphing tool (pnpm fix:graphing). It can send only
  * the fixed commands in GRAPHING_COMMANDS, by key:
- * - prints, exports of /tool graphing interface and resource, and a 3-packet
- *   ping, which change nothing;
+ * - the standard read-only commands every fix holds (lib/routeros/fix-runner.ts
+ *   HEALTH_COMMANDS: identity, resource, OSPF neighbours, a 3-packet ping to
+ *   1.1.1.1 and to 8.8.8.8), which change nothing;
+ * - exports of /tool graphing interface and resource, which change nothing;
  * - `add*`, only with --apply: the same bare `add` the standard templates in
  *   nycmesh-configs use (graph every interface / CPU, memory and disk, from
  *   any address, stored on disk). Only sent when the menu has no entry at all;
@@ -27,6 +29,7 @@ export const GRAPHING_COMMANDS = {
   resourceExport: "/tool graphing resource export terse",
   ospfNeighbors: "/routing ospf neighbor print terse",
   ping: "/ping 1.1.1.1 count=3",
+  pingFallback: "/ping 8.8.8.8 count=3",
   addInterface: "/tool graphing interface add",
   addResource: "/tool graphing resource add",
   removeInterface: "/tool graphing interface remove [find]",
@@ -34,6 +37,14 @@ export const GRAPHING_COMMANDS = {
 } as const;
 
 export type GraphingCommand = keyof typeof GRAPHING_COMMANDS;
+
+/** Every command that changes the device, and the one that undoes it (fix-contract.test.ts checks). */
+export const UNDO = {
+  addInterface: "removeInterface",
+  addResource: "removeResource",
+} as const satisfies Partial<Record<GraphingCommand, GraphingCommand>>;
+
+export { GRAPHING_COMMANDS as COMMANDS };
 
 const ALLOWED = new Set<string>(Object.values(GRAPHING_COMMANDS));
 
