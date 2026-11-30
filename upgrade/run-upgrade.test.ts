@@ -10,6 +10,7 @@ import {
   type Snapshot,
   type WaveOptions,
   type WirelessPeer,
+  checkCanaryGate,
   describeBaseline,
   findersFor,
   inWindow,
@@ -27,7 +28,7 @@ import {
 import type { LocalPackage } from "./stage-packages.ts";
 import { TEST_VERSIONS } from "./test-versions.ts";
 import { UPGRADE_COMMANDS } from "./upgrade-ssh.ts";
-import type { PlannedDevice } from "./wave-planner.ts";
+import type { PlannedDevice, UpgradePlan } from "./wave-planner.ts";
 
 describe("parsing", () => {
   it("reads uptimes", () => {
@@ -958,6 +959,74 @@ describe("runWaves", () => {
       ]),
     );
     expect(loadKnownMoves(path.join(fleetData, "missing"))).toEqual(new Map());
+  });
+
+  it("gates later nights on the canaries' recorded results", () => {
+    const fleetData = mkdtempSync(path.join(tmpdir(), "fleet-data-"));
+    const plan = {
+      devices: [
+        { host: "10.69.0.2", nn: 2, phase: "canary" },
+        { host: "10.69.0.3", nn: 3, phase: "canary" },
+        { host: "10.69.0.4", nn: 4, phase: "automatic" },
+      ],
+    } as unknown as UpgradePlan;
+    const write = (name: string, devices: object[], mode = "reboot") => {
+      mkdirSync(path.join(fleetData, name));
+      writeFileSync(
+        path.join(fleetData, name, "results.json"),
+        JSON.stringify({
+          planPath: "",
+          mode,
+          result: { devices, stoppedAt: null, stopReason: "" },
+        }),
+      );
+    };
+
+    // Nothing recorded yet: both canaries are missing.
+    const nothing = checkCanaryGate(plan, fleetData);
+    expect(nothing.canaries).toBe(2);
+    expect(nothing.problems).toHaveLength(2);
+    expect(nothing.problems[0]).toMatch(/no --reboot result yet/);
+
+    // A dry run doesn't count.
+    write(
+      "upgrade-20261108-030000-dry-run",
+      [{ host: "10.69.0.2", state: "dry-run-ok", problems: [], notes: [] }],
+      "dry-run",
+    );
+    expect(checkCanaryGate(plan, fleetData).problems).toHaveLength(2);
+
+    // One came back, one failed.
+    write("upgrade-20261109-030000-reboot", [
+      {
+        host: "10.69.0.2",
+        state: "upgraded",
+        problems: [],
+        notes: [],
+        warnings: ["management address moved"],
+      },
+      { host: "10.69.0.3", state: "failed", problems: ["no internet"], notes: [] },
+    ]);
+    const failed = checkCanaryGate(plan, fleetData);
+    expect(failed.problems).toEqual(["NN 3 10.69.0.3: failed (no internet)"]);
+    expect(failed.warnings).toEqual(["NN 2 10.69.0.2: management address moved"]);
+
+    // The latest result for each canary wins; warnings don't close the gate.
+    write("upgrade-20261110-030000-reboot", [
+      { host: "10.69.0.3", state: "upgraded", problems: [], notes: [] },
+    ]);
+    expect(checkCanaryGate(plan, fleetData)).toMatchObject({
+      problems: [],
+      warnings: ["NN 2 10.69.0.2: management address moved"],
+    });
+
+    // A plan without canaries has nothing to wait for.
+    const noCanaries = { devices: plan.devices.slice(2) } as unknown as UpgradePlan;
+    expect(checkCanaryGate(noCanaries, fleetData)).toEqual({
+      canaries: 0,
+      problems: [],
+      warnings: [],
+    });
   });
 
   it("checks internet from the device, and from the node's router for a bridged SXT", async () => {

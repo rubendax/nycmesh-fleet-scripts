@@ -120,6 +120,9 @@ pnpm upgrade:fleet --phase canary
 pnpm upgrade:fleet --plan "$PLAN" --phase canary --reboot
 ```
 
+The automatic and attended nights are gated on these results: `--reboot` refuses until every canary has a
+finished `upgraded` result from a `--reboot` run under `data/`. Check them, then go on.
+
 ### 4. The main night
 
 ```bash
@@ -256,11 +259,17 @@ upload error. Blocked devices are left untouched and don't stop the run.
 | Reboot the canaries | `pnpm upgrade:fleet --plan "$PLAN" --phase canary --reboot` |
 | Start early, wait for the window, keep the Mac awake | `caffeinate -i pnpm upgrade:fleet --plan "$PLAN" --phase canary --reboot --wait-for-window` |
 | One wave, asking first | `pnpm upgrade:fleet --plan "$PLAN" --wave 12 --reboot --confirm` |
+| Reboot past a failed canary gate | `pnpm upgrade:fleet --plan "$PLAN" --phase automatic --reboot --canary-override "why"` |
 | All options | `pnpm upgrade:fleet --help` |
 
 **`--reboot` needs `--plan FILE`**: it never guesses which plan to reboot from, so a re-plan made as an
 experiment can't change which devices a night touches. The dry run defaults to the newest plan, and warns if
 it's over 7 days old.
+
+**The canary gate:** a `--reboot` run that would reboot automatic or attended devices refuses unless every
+canary in the plan has a completed `upgraded` result from an earlier `--reboot` run under `data/`. A dry run,
+a failed or skipped canary, or a missing result closes it. The error lists each canary and its last state.
+`--canary-override "why"` proceeds anyway; the reason is printed and saved in `results.json`.
 
 For each wave:
 

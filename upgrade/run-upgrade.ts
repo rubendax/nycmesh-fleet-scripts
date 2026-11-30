@@ -58,6 +58,9 @@
  * again), anything else stops the run. Without a terminal, it stops.
  * --reboot refuses to run unless FLEET_MGMT_NN matches the NN the plan was
  * made for (the plan's attended devices depend on where the runner is).
+ * --reboot also refuses to reboot automatic or attended devices until every
+ * canary in the plan has a completed "upgraded" result from an earlier
+ * --reboot run; --canary-override WHY proceeds anyway.
  * Ctrl-C: the wave being rebooted is finished and checked, then the run stops;
  * pressed during a wave's preflight, that wave isn't rebooted.
  *
@@ -633,6 +636,62 @@ export function loadKnownMoves(fleetData: string): Map<string, string> {
 }
 
 const fileSafe = (text: string) => text.replace(/[^\w.-]+/g, "_");
+
+/** A canary's latest recorded reboot result, from any earlier run under fleetData. */
+export interface CanaryGate {
+  canaries: number;
+  /** Why the gate is closed; empty when every canary is recorded healthy. */
+  problems: string[];
+  /** Healthy canary results that still have warnings (moved address, a lost package). */
+  warnings: string[];
+}
+
+/**
+ * Whether the plan's canaries have all come back healthy in an earlier
+ * --reboot run. A canary is healthy only after the runner finished checking it
+ * (state "upgraded"), not from a dry run, a failed preflight, or a skip.
+ */
+export function checkCanaryGate(plan: UpgradePlan, fleetData: string): CanaryGate {
+  const canaries = plan.devices.filter((d) => d.phase === "canary");
+  const latest = new Map<string, DeviceRun>();
+  if (existsSync(fleetData)) {
+    const runs = readdirSync(fleetData)
+      .filter((name) => /^upgrade-\d{8}-\d{6}-reboot$/.test(name))
+      .sort();
+    for (const name of runs) {
+      const file = path.join(fleetData, name, "results.json");
+      if (!existsSync(file)) continue;
+      try {
+        const parsed = JSON.parse(readFileSync(file, "utf8")) as {
+          mode?: string;
+          result?: RunResult;
+        };
+        if (parsed.mode && parsed.mode !== "reboot") continue;
+        for (const run of parsed.result?.devices ?? []) latest.set(run.host, run);
+      } catch {
+        // Unreadable results: nothing learned from that run.
+      }
+    }
+  }
+
+  const problems: string[] = [];
+  const warnings: string[] = [];
+  for (const canary of canaries) {
+    const who = `NN ${canary.nn ?? "?"} ${canary.host}`;
+    const run = latest.get(canary.host);
+    if (!run) {
+      problems.push(`${who}: no --reboot result yet`);
+      continue;
+    }
+    if (run.state === "upgraded" || run.state === "already-upgraded") {
+      for (const warning of run.warnings ?? []) warnings.push(`${who}: ${warning}`);
+      continue;
+    }
+    const detail = [...(run.problems ?? []), ...(run.notes ?? [])].filter(Boolean).join("; ");
+    problems.push(`${who}: ${run.state}${detail ? ` (${detail})` : ""}`);
+  }
+  return { canaries: canaries.length, problems, warnings };
+}
 
 export async function preflight(
   device: PlannedDevice,
@@ -1249,6 +1308,8 @@ Options:
   --wait-for-window         started before the window: wait for it to open (at most 12 h), then go
   --confirm                 ask before every wave (attended waves always ask: y reboots, s skips
                             the wave and carries on, anything else stops)
+  --canary-override WHY     reboot automatic/attended devices even though the plan's canaries aren't
+                            all recorded healthy; WHY is logged and saved in results.json
   --binary-backup           also save and download a binary backup before rebooting (uses flash)
   --reboot-timeout N        seconds to wait for a device to come back (default 900)
   --settle-timeout N        seconds to wait for OSPF/interfaces/wireless to return (default 600)
@@ -1280,6 +1341,7 @@ async function main(): Promise<void> {
       "ignore-window": { type: "boolean", default: false },
       "wait-for-window": { type: "boolean", default: false },
       confirm: { type: "boolean", default: false },
+      "canary-override": { type: "string" },
       "binary-backup": { type: "boolean", default: false },
       "reboot-timeout": { type: "string", default: "900" },
       "settle-timeout": { type: "string", default: "600" },
@@ -1326,6 +1388,37 @@ async function main(): Promise<void> {
   warnIfStale("the plan", planPath, "re-run pnpm plan:fleet-upgrade");
   const versions = planVersionPolicy(plan.options, planPath);
   const devices = selectDevices(plan, selection);
+
+  // The canaries are the first devices through the upgrade. Don't reboot
+  // anything else until an earlier run has finished checking all of them.
+  const notCanaries = devices.some((d) => d.phase === "automatic" || d.phase === "attended");
+  const gate = checkCanaryGate(plan, DEFAULT_FLEET_DATA);
+  const gateDetail = gate.problems.map((problem) => `  ${problem}`).join("\n");
+  const override = args["canary-override"];
+  const overrodeCanaries =
+    notCanaries && args.reboot && gate.problems.length > 0 && Boolean(override);
+  if (notCanaries && gate.problems.length > 0) {
+    if (args.reboot && !override) {
+      throw new Error(
+        [
+          `The canary gate is closed: ${gate.problems.length} of ${gate.canaries} canary device(s) aren't recorded healthy.`,
+          gateDetail,
+          `Run the canary night first: pnpm upgrade:fleet --plan "${planPath}" --phase canary --reboot`,
+          "Then check it: pnpm check:fleet-upgrade --phase canary",
+          'To reboot anyway, say why: --canary-override "reason"',
+        ].join("\n"),
+      );
+    }
+    if (args.reboot) console.warn(`WARNING: canary gate overridden (${override}):\n${gateDetail}`);
+    else
+      console.warn(`WARNING (a --reboot run would refuse): canary gate is closed:\n${gateDetail}`);
+  } else if (notCanaries && gate.canaries === 0) {
+    console.warn("WARNING: this plan has no canaries; nothing was validated first.");
+  }
+  if (notCanaries && gate.warnings.length > 0) {
+    console.warn("Canaries came back with warnings:");
+    for (const warning of gate.warnings) console.warn(`  ${warning}`);
+  }
 
   try {
     process.loadEnvFile(".env");
@@ -1402,7 +1495,16 @@ async function main(): Promise<void> {
 
   writeFileAtomic(
     path.join(outDir, "results.json"),
-    `${JSON.stringify({ planPath, mode, result }, null, 2)}\n`,
+    `${JSON.stringify(
+      {
+        planPath,
+        mode,
+        ...(overrodeCanaries ? { canaryOverride: override } : {}),
+        result,
+      },
+      null,
+      2,
+    )}\n`,
   );
   const counts = new Map<string, number>();
   for (const run of result.devices) counts.set(run.state, (counts.get(run.state) ?? 0) + 1);
