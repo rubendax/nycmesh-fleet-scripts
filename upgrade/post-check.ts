@@ -18,6 +18,7 @@ import { parseArgs } from "node:util";
 
 import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
 import { formatStamp, writeFileAtomic } from "../lib/files.ts";
+import { warnIfStale } from "../lib/freshness.ts";
 import { parseKeyValuePrint, parsePing, parseTerse, parseUptime } from "../lib/routeros/parse.ts";
 import type { SshLogin } from "../lib/routeros/readonly-ssh.ts";
 import { type CheckSession, openCheckSession } from "./check-ssh.ts";
@@ -171,6 +172,7 @@ async function main(): Promise<void> {
   }
   const planPath = path.resolve(args.plan ?? newestPlan(DEFAULT_FLEET_DATA));
   const plan = JSON.parse(readFileSync(planPath, "utf8")) as UpgradePlan;
+  warnIfStale("the plan", planPath, "re-run pnpm plan:fleet-upgrade");
   const target = planVersionPolicy(plan.options, planPath).v6.target;
   // Devices the upgrade runner found at another (DHCP) address are checked there.
   const moves = loadKnownMoves(DEFAULT_FLEET_DATA);

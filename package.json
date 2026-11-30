@@ -18,6 +18,8 @@
     "fix:bridge-filters": "node --experimental-strip-types --disable-warning=ExperimentalWarning fixes/bridge-filters/enable-bridge-filters.ts",
     "fix:graphing": "node --experimental-strip-types --disable-warning=ExperimentalWarning fixes/graphing/add-graphing.ts",
     "vuln-report": "python3 -I survey/vuln-report.py",
+    "doctor": "node --experimental-strip-types --disable-warning=ExperimentalWarning doctor/doctor.ts",
+    "check:setup": "node --experimental-strip-types --disable-warning=ExperimentalWarning doctor/doctor.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "lint": "biome check ."

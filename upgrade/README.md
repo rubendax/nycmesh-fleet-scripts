@@ -25,7 +25,8 @@ can still get to it.
 
 A device on the path between the runner and the rest of the fleet is attended: rebooting it cuts the runner
 off. So the plan is only right for the NN it was made for. The planner requires `FLEET_MGMT_NN` (or
-`--mgmt-nn`), and `pnpm upgrade:fleet --reboot` refuses to run unless `FLEET_MGMT_NN` matches the plan's.
+`--mgmt-nn`), and `pnpm upgrade:fleet --reboot` needs `--plan FILE` and refuses unless `FLEET_MGMT_NN`
+matches the plan's.
 If someone else made the plan from somewhere else, re-plan. `--mgmt-nn none` makes a plan to read only;
 the runner warns about it.
 
@@ -58,7 +59,9 @@ to `partial-<stamp>/`, so the planner never picks them as the newest inventory.
 
 ## Runbook
 
-Every command below is one line, safe to copy and paste on its own. Run them from the repo root.
+Every command below is one line, safe to copy and paste on its own. Run them from the repo root. The ones
+that change devices take `--plan "$PLAN"`, where `PLAN` is the plan you read and reviewed (the planner prints
+its path; it is not necessarily the newest if someone re-planned since).
 
 ### 0. Before anything changes
 
@@ -85,7 +88,11 @@ pnpm plan:fleet-upgrade
 ```
 
 Read `data/<newest survey>/upgrade-plan-*.md`, especially its warnings. The only expected warning is
-that NN2827's main router stays in the automatic waves.
+that NN2827's main router stays in the automatic waves. Then set the plan path the rest of the runbook uses:
+
+```bash
+PLAN="data/<stamp>/upgrade-plan-<stamp>.json"   # the path the planner printed
+```
 
 ### 1. Stage the package
 
@@ -99,7 +106,7 @@ Upload. This can happen any time before the nights: a staged device installs the
 whatever causes it, and that's accepted.
 
 ```bash
-pnpm stage:fleet-upgrade --phase canary,automatic,attended --upload
+pnpm stage:fleet-upgrade --plan "$PLAN" --phase canary,automatic,attended --upload
 ```
 
 ### 2. Dry run of the reboots (changes nothing; saves each config)
@@ -111,19 +118,19 @@ pnpm upgrade:fleet --phase canary
 ### 3. Canary night (between 03:00 and 06:00), then a day or two of watching
 
 ```bash
-pnpm upgrade:fleet --phase canary --reboot
+pnpm upgrade:fleet --plan "$PLAN" --phase canary --reboot
 ```
 
 ### 4. The main night
 
 ```bash
-pnpm upgrade:fleet --phase automatic --reboot
+pnpm upgrade:fleet --plan "$PLAN" --phase automatic --reboot
 ```
 
 Then the attended devices, on their own night(s). See [The attended night](#the-attended-night) first.
 
 ```bash
-pnpm upgrade:fleet --phase attended --reboot
+pnpm upgrade:fleet --plan "$PLAN" --phase attended --reboot
 ```
 
 ### 5. Afterwards
@@ -190,13 +197,15 @@ already upgraded are skipped, so it carries on from where it stopped.
 |---|---|
 | Show the local packages' SHA-256 | `pnpm stage:fleet-upgrade --print-checksums` |
 | Check only (the default; changes nothing) | `pnpm stage:fleet-upgrade --phase canary` |
-| Upload and verify | `pnpm stage:fleet-upgrade --phase canary --upload` |
+| Upload and verify | `pnpm stage:fleet-upgrade --plan "$PLAN" --phase canary --upload` |
 | Remove our package again | `pnpm stage:fleet-upgrade --nn 227 --unstage` |
 | Remove ours and older `routeros-<arch>-<version>.npk` uploads | `pnpm stage:fleet-upgrade --nn 369 --unstage --remove-stale` |
-| Upload to one device with extra packages, letting them go | `pnpm stage:fleet-upgrade --host 10.69.73.25 --upload --allow-extra-packages` |
-| Stage `gps` on the Cubes that need the upgrade (alongside the main package) | `pnpm stage:fleet-upgrade --host 10.97.105.249,10.97.105.229,10.97.105.195,10.69.2.45,10.96.250.184 --upload` |
+| Upload to one device with extra packages, letting them go | `pnpm stage:fleet-upgrade --plan "$PLAN" --host 10.69.73.25 --upload --allow-extra-packages` |
+| Stage `gps` on the Cubes that need the upgrade (alongside the main package) | `pnpm stage:fleet-upgrade --plan "$PLAN" --host 10.97.105.249,10.97.105.229,10.97.105.195,10.69.2.45,10.96.250.184 --upload` |
 | All options | `pnpm stage:fleet-upgrade --help` |
 
+- **`--upload` needs `--plan FILE`** (or `--from-survey DIR`, below): it never guesses which plan to upload
+  for. The other modes default to the newest plan, and warn if it's over 7 days old.
 - **Packages:** they come from `routeros-binaries/` (`.npk` files are git-ignored). They must match
   `routeros-binaries/SHA256SUMS`, which was checked against download.mikrotik.com on 2026-11-06.
   `gps-6.49.23-arm.npk` comes from MikroTik's `all_packages-arm-6.49.23.zip` (downloaded 2026-11-07).
@@ -243,10 +252,14 @@ upload error. Blocked devices are left untouched and don't stop the run.
 | What | Command |
 |---|---|
 | Dry run (preflight and baselines only) | `pnpm upgrade:fleet --phase canary` |
-| Reboot the canaries | `pnpm upgrade:fleet --phase canary --reboot` |
-| Start early, wait for the window, keep the Mac awake | `caffeinate -i pnpm upgrade:fleet --phase canary --reboot --wait-for-window` |
-| One wave, asking first | `pnpm upgrade:fleet --wave 12 --reboot --confirm` |
+| Reboot the canaries | `pnpm upgrade:fleet --plan "$PLAN" --phase canary --reboot` |
+| Start early, wait for the window, keep the Mac awake | `caffeinate -i pnpm upgrade:fleet --plan "$PLAN" --phase canary --reboot --wait-for-window` |
+| One wave, asking first | `pnpm upgrade:fleet --plan "$PLAN" --wave 12 --reboot --confirm` |
 | All options | `pnpm upgrade:fleet --help` |
+
+**`--reboot` needs `--plan FILE`**: it never guesses which plan to reboot from, so a re-plan made as an
+experiment can't change which devices a night touches. The dry run defaults to the newest plan, and warns if
+it's over 7 days old.
 
 For each wave:
 

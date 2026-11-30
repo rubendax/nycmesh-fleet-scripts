@@ -138,18 +138,9 @@ dist
 .yarn/install-state.gz
 .pnp.*
 
-# React Router
-.react-router/
-build/
-
 # Python
 __pycache__*
-*.csv
 .python*
-
-# Request log data (persisted via Docker volume)
-data/*
-!data/.gitkeep
 
 # Fleet tool results: device lists and configs. Never commit.
 data/

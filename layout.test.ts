@@ -11,6 +11,7 @@ import { describe, expect, it } from "vitest";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const TOOLS = [
+  "doctor",
   "survey",
   "audit",
   "upgrade",
@@ -27,7 +28,7 @@ function sourceFiles(dir: string): string[] {
   });
 }
 
-const ALL = ["lib", "survey", "audit", "upgrade", "fixes"].flatMap(sourceFiles);
+const ALL = ["lib", "doctor", "survey", "audit", "upgrade", "fixes"].flatMap(sourceFiles);
 
 const owner = (file: string) =>
   file.startsWith(`lib${path.sep}`)

@@ -83,6 +83,7 @@ import { parseArgs } from "node:util";
 
 import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
 import { formatStamp, writeFileAtomic } from "../lib/files.ts";
+import { warnIfStale } from "../lib/freshness.ts";
 import { onCtrlC } from "../lib/routeros/cli.ts";
 import { HostKeyError } from "../lib/routeros/known-hosts.ts";
 import {
@@ -1260,7 +1261,8 @@ Options:
   --wireless-ratio R        share of the stable wireless peers (not WDS) that must return (default 0.8)
   --max-preflight-failed R  stop if more than this share of a wave fails preflight (default 0.2)
   --workers N               devices checked at once (default 16)
-  --plan FILE               upgrade plan JSON (default: newest under data)
+  --plan FILE               upgrade plan JSON (required with --reboot; the dry run defaults to the
+                            newest under data, with a warning if it's over 7 days old)
   --packages-dir DIR        default routeros-binaries/ next to this script
   --output-dir DIR          default data/upgrade-<stamp>-<dry-run|reboot>`;
 
@@ -1307,6 +1309,11 @@ async function main(): Promise<void> {
   if (Object.values(selection).every((v) => v.length === 0)) {
     throw new Error("Select devices with --phase, --night, --wave, --nn or --host");
   }
+  if (args.reboot && !args.plan) {
+    throw new Error(
+      "--reboot needs --plan FILE: it never guesses which plan to reboot from. Pass the plan you reviewed (or make one with pnpm plan:fleet-upgrade).",
+    );
+  }
 
   const packagesDir = path.resolve(args["packages-dir"]);
   const packages = await loadPackages(packagesDir);
@@ -1316,6 +1323,7 @@ async function main(): Promise<void> {
 
   const planPath = path.resolve(args.plan ?? newestPlan(DEFAULT_FLEET_DATA));
   const plan = JSON.parse(readFileSync(planPath, "utf8")) as UpgradePlan;
+  warnIfStale("the plan", planPath, "re-run pnpm plan:fleet-upgrade");
   const versions = planVersionPolicy(plan.options, planPath);
   const devices = selectDevices(plan, selection);
 

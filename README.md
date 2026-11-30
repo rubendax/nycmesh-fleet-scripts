@@ -39,7 +39,13 @@ Node 22.6 or later (it runs the `.ts` files directly; no build step) and pnpm.
 ```bash
 pnpm install
 pnpm test
+pnpm check:setup        # or: pnpm run doctor
 ```
+
+`pnpm check:setup` checks this machine: the Node version, `.env` and its required settings, whether it looks
+like it's on the mesh, the OSPF LSDB source, your `FLEET_MGMT_NN`, the latest survey and the SSH host keys.
+`--offline` skips the LSDB check. It changes nothing, and exits 1 if something must be fixed. (Use
+`pnpm run doctor`; `pnpm doctor` is pnpm's own command.)
 
 Create `.env` in the repo root (git-ignored). The tools read it from the current directory:
 
@@ -83,6 +89,7 @@ Run the tools from a machine on the mesh, from the repo root (every tool takes `
 
 | Command | Tool |
 |---|---|
+| `pnpm check:setup` (`pnpm run doctor`) | this machine's setup |
 | `pnpm survey:fleet` | [survey](survey/README.md) |
 | `pnpm vuln-report data/<stamp>` | [vulnerability report](survey/README.md#vulnerability-report) |
 | `pnpm audit:fleet` | [compromise audit](audit/README.md) |
@@ -102,6 +109,9 @@ Run the tools from a machine on the mesh, from the repo root (every tool takes `
 | RouterOS packages | stager, runner | download into `upgrade/routeros-binaries/` and check against `SHA256SUMS` |
 
 The planner also takes a saved LSDB (`--lsdb FILE`), so with `--no-meshdb --no-uisp` it needs no network at all.
+
+Tools warn when the survey or plan they start from is over 7 days old. They still run: check it's the data you
+mean before a change.
 
 ## Dependencies
 

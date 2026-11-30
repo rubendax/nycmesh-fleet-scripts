@@ -55,6 +55,7 @@ import { parseArgs } from "node:util";
 
 import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
 import { formatStamp, writeFileAtomic } from "../lib/files.ts";
+import { warnIfStale } from "../lib/freshness.ts";
 import { type InventoryDevice, loadInventory } from "../lib/inventory.ts";
 import { onCtrlC } from "../lib/routeros/cli.ts";
 import { parseKeyValuePrint, parseSize, parseTerse } from "../lib/routeros/parse.ts";
@@ -654,8 +655,9 @@ Options:
                            enabled v7 package (wireless, wifi-qcom…) needs its .npk in --packages-dir
   --stop-on-error          stop after the first device that errors (connection or upload); devices a
                            check blocks are left untouched and don't stop the run
-  --plan FILE              upgrade plan JSON (default: newest under data); its fixed versions
-                           are the ones it was planned with
+  --plan FILE              upgrade plan JSON (required with --upload); its fixed versions are the
+                           ones it was planned with. Other modes default to the newest under data
+                           (with a warning if it's over 7 days old)
   --versions FILE          with --from-survey: fixed versions and v6 target (default FLEET_UPGRADE_VERSIONS,
                            else versions.json next to this script)
   --packages-dir DIR       default routeros-binaries/ next to this script
@@ -710,6 +712,18 @@ async function main(): Promise<void> {
     return;
   }
 
+  const modes = (["check", "upload", "unstage"] as const).filter((m) => args[m]);
+  if (modes.length > 1) throw new Error("Pick one of --check, --upload, --unstage");
+  if (args["remove-stale"] && !args.unstage) {
+    throw new Error("--remove-stale only goes with --unstage");
+  }
+  const mode: Mode = modes[0] ?? "check";
+  if (mode === "upload" && !args.plan && !args["from-survey"]) {
+    throw new Error(
+      "--upload needs --plan FILE (or --from-survey DIR): it never guesses which plan to upload for. Pass the plan you reviewed (or make one with pnpm plan:fleet-upgrade).",
+    );
+  }
+
   const packagesDir = path.resolve(args["packages-dir"]);
   const packages = await loadPackages(packagesDir);
   if (args["print-checksums"]) {
@@ -726,13 +740,6 @@ async function main(): Promise<void> {
     );
   }
   verifyPackages(packages, parseChecksums(readFileSync(sumsPath, "utf8")));
-
-  const modes = (["check", "upload", "unstage"] as const).filter((m) => args[m]);
-  if (modes.length > 1) throw new Error("Pick one of --check, --upload, --unstage");
-  if (args["remove-stale"] && !args.unstage) {
-    throw new Error("--remove-stale only goes with --unstage");
-  }
-  const mode: Mode = modes[0] ?? "check";
 
   const selection: Selection = {
     phases: list(args.phase),
@@ -776,6 +783,11 @@ async function main(): Promise<void> {
     devices = selectDevices(plan, selection);
     versions = planVersionPolicy(plan.options, planPath);
     target = versions.v6.target;
+  }
+  if (surveyDir) {
+    warnIfStale("the survey", planPath, "re-run pnpm survey:fleet");
+  } else {
+    warnIfStale("the plan", planPath, "re-run pnpm plan:fleet-upgrade");
   }
   const missing = packages.filter((p) => !p.extra && p.version === target).length === 0;
   if (missing) throw new Error(`No ${target} packages in ${packagesDir}`);

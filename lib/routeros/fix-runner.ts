@@ -40,6 +40,7 @@ import { createInterface } from "node:readline/promises";
 
 import { FLEET_DATA_DIR } from "../data-dir.ts";
 import { formatStamp, writeFileAtomic } from "../files.ts";
+import { warnIfStale } from "../freshness.ts";
 import { type InventoryDevice, loadInventory } from "../inventory.ts";
 import { haltedLine, runExit } from "./cli.ts";
 import { parseKeyValuePrint, parseOspfFull, parsePing, parseTerse } from "./parse.ts";
@@ -432,6 +433,7 @@ export function loadFixTargets(
   wanted?: (d: InventoryDevice) => boolean,
 ): { inventoryFile: string; targets: FixTarget[] } {
   const inventory = loadInventory(args.inventory, FLEET_DATA_DIR);
+  warnIfStale("the survey", inventory.file, "re-run pnpm survey:fleet");
   return {
     inventoryFile: inventory.file,
     targets: selectFixTargets(inventory.devices, args, wanted),

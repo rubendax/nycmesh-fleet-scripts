@@ -40,6 +40,7 @@ import { parseArgs } from "node:util";
 
 import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
 import { formatStamp, writeFileAtomic } from "../lib/files.ts";
+import { warnIfStale } from "../lib/freshness.ts";
 import { type InventoryDevice, loadInventory } from "../lib/inventory.ts";
 import { fetchLiveLsdb } from "../lib/lsdb.ts";
 import {
@@ -887,6 +888,7 @@ async function main(): Promise<void> {
 
   const { file: inventoryPath, devices } = loadInventory(args.inventory, DEFAULT_FLEET_DATA);
   console.log(`Inventory: ${inventoryPath} (${devices.length} devices)`);
+  warnIfStale("the survey", inventoryPath, "re-run pnpm survey:fleet");
 
   let lsdb: Lsdb;
   if (args.lsdb) {
