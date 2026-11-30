@@ -71,12 +71,24 @@ describe("fetchLiveLsdb", () => {
     ).rejects.toThrow(/OSPF API: HTTP 502\n {2}router 10\.69\.24\.81: timeout/);
   });
 
+  it("says to set OSPF_LSDB_ROUTERS when the API fails and none is set", async () => {
+    await expect(
+      fetchLiveLsdb({
+        sources: ["api", "router"],
+        routers: [],
+        fetchApi: async () => {
+          throw new Error("HTTP 502");
+        },
+      }),
+    ).rejects.toThrow(/router: OSPF_LSDB_ROUTERS isn't set/);
+  });
+
   it("reads OSPF_LSDB_ROUTERS and LSDB_SOURCES", () => {
     expect(lsdbRouters({ OSPF_LSDB_ROUTERS: " 10.69.1.1, 10.69.2.2 " })).toEqual([
       "10.69.1.1",
       "10.69.2.2",
     ]);
-    expect(lsdbRouters({})).toEqual(["10.69.24.81"]);
+    expect(lsdbRouters({})).toEqual([]);
     expect(lsdbSources({})).toEqual(["api", "router"]);
     expect(lsdbSources({ LSDB_SOURCES: "router" })).toEqual(["router"]);
     expect(() => lsdbSources({ LSDB_SOURCES: "api,carrier-pigeon" })).toThrow(/carrier-pigeon/);

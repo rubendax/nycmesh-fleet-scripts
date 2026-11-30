@@ -230,14 +230,14 @@ describe("planUpgrade", () => {
       "10.69.0.8", // v7, manual: listed, and the hub gets a warning
       "10.70.3.10",
     ]);
-    expect(plan({ mgmtNns: [99] }).warnings[0]).toMatch(/--mgmt-nn 99/);
+    expect(plan({ mgmtNns: [99] }).warnings[0]).toMatch(/runner NN 99 /);
   });
 
-  it("makes --attended-nn devices attended", () => {
-    const { devices: out } = plan({ attendedNns: [5, 8] });
+  it("makes named attended devices attended, with the reason given", () => {
+    const { devices: out } = plan({ attendedNns: [5, 8], nnNotes: { "5": "hub with backups" } });
     expect(find(out, "10.69.0.5")).toMatchObject({
       phase: "attended",
-      reason: "named (--attended-nn)",
+      reason: "named attended: hub with backups",
     });
     // Manual stays manual.
     expect(find(out, "10.69.0.8").phase).toBe("manual");
@@ -254,10 +254,11 @@ describe("planUpgrade", () => {
     const canaries = out.filter((d) => d.phase === "canary");
     // NN 7 is a leaf; NN 8 is v7 (manual). One more leaf per board: none left for the OmniTik board.
     expect(canaries.map((d) => d.host)).toEqual(["10.69.0.7"]);
+    expect(canaries[0].reason).toBe("named canary: --canary-nn");
     expect(waves[0].phase).toBe("canary");
     // NN 8 (v7, manual) can't be a canary, and says so.
     expect(plan({ canaryNns: [8] }).warnings).toEqual([
-      "--canary-nn 8: no canary there: 10.69.0.8 is manual (RouterOS v7: upgrade by hand to 7.23.8+ / 7.24.3+ / 7.25+)",
+      "named canary NN 8: no canary there: 10.69.0.8 is manual (RouterOS v7: upgrade by hand to 7.23.8+ / 7.24.3+ / 7.25+)",
     ]);
     // Neighbours of a router that's being upgraded aren't leaves.
     expect(find(out, "10.70.3.10").phase).toBe("automatic");

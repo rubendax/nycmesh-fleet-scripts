@@ -1,0 +1,41 @@
+{
+  "_help": [
+    "NNs the upgrade planner treats specially, chosen by people. Each needs a reason, so the next maintainer",
+    "can tell whether it still holds. pnpm plan:fleet-upgrade reads this file (--planner-config FILE or",
+    "FLEET_UPGRADE_PLANNER=FILE for another one, --no-planner-config for none).",
+    "canaries: upgraded first, on their own night. Pick leaf devices someone can get to if one doesn't come back.",
+    "  The planner warns about any that can't be a canary (v7, already fixed, not a leaf, too many installs).",
+    "attended: always one at a time, with a [y/N] before each, whatever the outage model says (e.g. hubs with",
+    "  backup paths, which the model rates as low-risk).",
+    "exclude: left out of the plan altogether.",
+    "canariesPerBoard: automatic canaries per board on top of the named ones (planner default 2).",
+    "--canary-nn, --attended-nn and --exclude-nn add NNs for one plan without editing this file.",
+    "Where you run the upgrade from is per person, not here: FLEET_MGMT_NN in .env."
+  ],
+  "canariesPerBoard": 0,
+  "canaries": {
+    "116": "September 2026 round: leaf device a volunteer could reach",
+    "139": "September 2026 round: leaf device a volunteer could reach",
+    "146": "September 2026 round: leaf device a volunteer could reach",
+    "153": "September 2026 round: leaf device a volunteer could reach",
+    "158": "September 2026 round: leaf device a volunteer could reach",
+    "243": "September 2026 round: leaf device a volunteer could reach",
+    "274": "September 2026 round: leaf device a volunteer could reach",
+    "306": "September 2026 round: leaf device a volunteer could reach",
+    "308": "September 2026 round: leaf device a volunteer could reach",
+    "309": "September 2026 round: leaf device a volunteer could reach",
+    "369": "September 2026 round: leaf device a volunteer could reach",
+    "440": "September 2026 round: leaf device a volunteer could reach",
+    "1006": "September 2026 round: leaf device a volunteer could reach",
+    "2827": "September 2026 round: leaf device a volunteer could reach (its main router isn't a leaf and stays automatic)",
+    "4126": "September 2026 round: leaf device a volunteer could reach",
+    "7119": "September 2026 round: leaf device a volunteer could reach",
+    "7325": "September 2026 round: leaf device a volunteer could reach",
+    "7535": "September 2026 round: leaf device a volunteer could reach",
+    "7784": "September 2026 round: leaf device a volunteer could reach"
+  },
+  "attended": {
+    "2282": "hub with backup paths: the outage model rates it low-risk"
+  },
+  "exclude": {}
+}

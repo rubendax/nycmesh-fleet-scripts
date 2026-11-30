@@ -6,7 +6,9 @@
  * 2. A mesh router over SSH (OSPF_LSDB_ROUTERS, tried in order): one read-only
  *    `print` through lib/routeros/readonly-ssh.ts. Every backbone router holds
  *    the same LSDB. For when the API is down (it served an empty LSDB for most
- *    of 2026-11-13). Keep this off supernode routers.
+ *    of 2026-11-13). Set it per person, in .env, to a router near where you
+ *    join the mesh (RouterOS 6 or 7), never a supernode's. Unset: no router
+ *    fallback.
  *
  * LSDB_SOURCES=api,router (the default) sets the order; "router" alone skips
  * the API. A source with fewer than MIN_ROUTERS routers is treated as broken
@@ -20,12 +22,6 @@ import {
   type SshLogin,
   openReadOnlySession,
 } from "./routeros/readonly-ssh.ts";
-
-/**
- * NN2481's core (LHG 60G, RouterOS 6): where the server that runs these tools
- * joins the mesh. Any router works (RouterOS 6 or 7), but not a supernode's.
- */
-export const LSDB_SOURCE_ROUTERS = ["10.69.24.81"];
 
 /** The full mesh has about 840 routers. */
 export const MIN_ROUTERS = 100;
@@ -43,13 +39,12 @@ export interface LiveLsdb {
   failures: string[];
 }
 
-/** OSPF_LSDB_ROUTERS (comma-separated), else LSDB_SOURCE_ROUTERS. */
+/** OSPF_LSDB_ROUTERS (comma-separated); empty when unset. */
 export function lsdbRouters(env: Record<string, string | undefined> = process.env): string[] {
-  const configured = (env.OSPF_LSDB_ROUTERS ?? "")
+  return (env.OSPF_LSDB_ROUTERS ?? "")
     .split(",")
     .map((host) => host.trim())
     .filter(Boolean);
-  return configured.length > 0 ? configured : LSDB_SOURCE_ROUTERS;
 }
 
 /** LSDB_SOURCES (comma-separated "api" / "router"), else api then router. */
@@ -112,7 +107,13 @@ export async function fetchLiveLsdb(options: LiveLsdbOptions = {}): Promise<Live
 
     const readLsas =
       options.readLsas ?? ((host: string) => readRouterLsas(host, options.login ?? loginFromEnv()));
-    for (const host of options.routers ?? lsdbRouters()) {
+    const routers = options.routers ?? lsdbRouters();
+    if (routers.length === 0) {
+      failures.push(
+        "router: OSPF_LSDB_ROUTERS isn't set (in .env: a router near where you join the mesh, not a supernode)",
+      );
+    }
+    for (const host of routers) {
       options.signal?.throwIfAborted();
       try {
         const lsdb = check(

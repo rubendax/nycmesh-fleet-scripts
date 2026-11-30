@@ -21,12 +21,15 @@
  *   is no bigger than the sum of their outages (no two devices are each other's
  *   backup). It's capped in size and in installs at risk.
  * - Phases: canary (leaf devices per board, plus named NNs), automatic waves,
- *   attended (outage above --attended-above installs, one per wave), and manual
- *   (v7, not placeable in OSPF, or unknown version).
+ *   attended (outage above --attended-above installs, on the runner's path, or
+ *   named; one per wave), and manual (v7, not placeable in OSPF, or unknown
+ *   version).
+ * - Named NNs (canaries, always-attended, excluded) come from planner.json,
+ *   each with a reason; the runner's NN from FLEET_MGMT_NN. See planner-config.ts.
  *
  * Usage (from the repo root, with .env present):
  *   pnpm plan:fleet-upgrade                           # newest inventory in data/
- *   pnpm plan:fleet-upgrade --canary-nn 227,1934 --waves-per-night 12
+ *   pnpm plan:fleet-upgrade --canary-nn 227 --waves-per-night 12
  *   pnpm plan:fleet-upgrade --help
  */
 
@@ -48,6 +51,13 @@ import {
   computeExitTree,
 } from "../lib/ospf.ts";
 import {
+  emptyPlannerConfig,
+  loadPlannerConfig,
+  plannerConfigFile,
+  resolveMgmtNns,
+  withCommandLineNns,
+} from "./planner-config.ts";
+import {
   type UpgradeNeed,
   type VersionPolicy,
   describeV7Fixed,
@@ -57,8 +67,6 @@ import {
 } from "./versions.ts";
 
 const DEFAULT_FLEET_DATA = FLEET_DATA_DIR;
-/** Where the home server that runs the upgrades joins the mesh. */
-export const DEFAULT_MGMT_NN = 2481;
 
 // ── Versions ──────────────────────────────────────────────────────────────
 // The thresholds are in versions.json; see versions.ts.
@@ -94,10 +102,15 @@ export interface PlanOptions {
   attendedNns: number[];
   /** NNs left out of the plan altogether. */
   excludeNns: number[];
+  /** Why each named NN (canary, attended, exclude) is there, keyed by NN: planner.json's reasons. */
+  nnNotes?: Record<string, string>;
+  /** The planner.json the named NNs came from ("none" without one). */
+  plannerConfig?: string;
   /**
-   * NN(s) the upgrade runner sits at. Losing the path to it counts as an outage
-   * too: a device on the runner's path is attended, and goes after everything
-   * it would cut the runner off from.
+   * NN(s) the upgrade runner sits at (FLEET_MGMT_NN). Losing the path to it
+   * counts as an outage too: a device on the runner's path is attended, and
+   * goes after everything it would cut the runner off from. Empty only with
+   * --mgmt-nn none.
    */
   mgmtNns: number[];
 }
@@ -245,6 +258,7 @@ export function planUpgrade(
   const warnings: string[] = [];
   const excluded = new Set(options.excludeNns);
   const attendedNns = new Set(options.attendedNns ?? []);
+  const note = (nn: number, fallback: string) => options.nnNotes?.[String(nn)] ?? fallback;
 
   const toExit = createRouterReachability(topology);
   const mgmtNns = new Set(options.mgmtNns);
@@ -252,7 +266,9 @@ export function planUpgrade(
     .filter((r) => r.nn !== null && mgmtNns.has(r.nn))
     .map((r) => r.routerId);
   if (mgmtNns.size > 0 && mgmtRouters.length === 0) {
-    warnings.push(`--mgmt-nn ${options.mgmtNns.join(",")}: no such router in the LSDB; ignored`);
+    warnings.push(
+      `runner NN ${options.mgmtNns.join(",")} (FLEET_MGMT_NN / --mgmt-nn): no such router in the LSDB; ignored`,
+    );
   }
   const toMgmt = mgmtRouters.length ? createRouterReachability(topology, mgmtRouters, "to") : null;
   const fromMgmt = mgmtRouters.length
@@ -356,7 +372,7 @@ export function planUpgrade(
     planned.push(item);
 
     if (device.nn !== null && excluded.has(device.nn)) {
-      item.reason = "excluded (--exclude-nn)";
+      item.reason = `excluded: ${note(device.nn, "--exclude-nn")}`;
       continue;
     }
     if (need === "fixed") {
@@ -416,7 +432,7 @@ export function planUpgrade(
       item.reason = `${item.outageInstalls} installs cut off while it reboots`;
     } else if (device.nn !== null && attendedNns.has(device.nn)) {
       item.phase = "attended";
-      item.reason = "named (--attended-nn)";
+      item.reason = `named attended: ${note(device.nn, "--attended-nn")}`;
     } else {
       item.phase = "automatic";
     }
@@ -456,10 +472,10 @@ export function planUpgrade(
     if (w.device.nn !== null && canaryNns.has(w.device.nn) && w.device.phase === "automatic") {
       if (isLeaf(w)) {
         w.device.phase = "canary";
-        w.device.reason = "named canary (--canary-nn)";
+        w.device.reason = `named canary: ${note(w.device.nn, "--canary-nn")}`;
       } else {
         warnings.push(
-          `--canary-nn ${w.device.nn}: ${w.device.host} isn't a leaf (others depend on it or it waits on others); left in the automatic waves`,
+          `named canary NN ${w.device.nn}: ${w.device.host} isn't a leaf (others depend on it or it waits on others); left in the automatic waves`,
         );
       }
     }
@@ -470,7 +486,7 @@ export function planUpgrade(
     const why = here.length
       ? here.map((d) => `${d.host} is ${d.phase}${d.reason ? ` (${d.reason})` : ""}`).join("; ")
       : "no devices there in the inventory";
-    warnings.push(`--canary-nn ${nn}: no canary there: ${why}`);
+    warnings.push(`named canary NN ${nn}: no canary there: ${why}`);
   }
   const byBoard = new Map<string, Work[]>();
   for (const w of work) {
@@ -676,7 +692,8 @@ export function toMarkdown(plan: UpgradePlan): string {
     "",
     `- Inventory: ${plan.inventory}`,
     `- LSDB: ${plan.lsdbUpdated}; installs: ${plan.installsSource}`,
-    `- Runner at NN ${plan.options.mgmtNns.join(", ") || "(not set)"}`,
+    `- Runner at NN ${plan.options.mgmtNns.join(", ") || "(none: --mgmt-nn none, so devices on the runner's path aren't flagged)"}`,
+    `- Named NNs from: ${plan.options.plannerConfig ?? "(not recorded)"}`,
     `- Versions: v6 below ${plan.options.versions.v6.fixed} → ${plan.options.versions.v6.target}; v7 fixed at ${describeV7Fixed(plan.options.versions)} (by hand). Covers: ${plan.options.versions.advisories.join("; ")}`,
     `- Waves: up to ${plan.options.maxWaveSize} devices and ${plan.options.maxInstallsPerWave} installs at risk; attended above ${plan.options.attendedAbove} installs.`,
     "",
@@ -704,6 +721,27 @@ export function toMarkdown(plan: UpgradePlan): string {
         "",
       );
     }
+  }
+
+  const named: [string, number[]][] = [
+    ["canary", plan.options.canaryNns],
+    ["attended", plan.options.attendedNns],
+    ["exclude", plan.options.excludeNns],
+  ];
+  if (named.some(([, nns]) => nns.length > 0)) {
+    lines.push("## Named NNs", "", "| List | NN | Why | Devices: phase |", "|---|---|---|---|");
+    for (const [list, nns] of named) {
+      for (const nn of [...nns].sort((a, b) => a - b)) {
+        const here = plan.devices.filter((d) => d.nn === nn);
+        const outcome = here.length
+          ? here.map((d) => `${d.host}: ${d.phase}`).join(", ")
+          : "not in the inventory";
+        lines.push(
+          `| ${list} | ${nn} | ${plan.options.nnNotes?.[String(nn)] ?? ""} | ${outcome} |`,
+        );
+      }
+    }
+    lines.push("");
   }
 
   const manual = plan.devices.filter((d) => d.phase === "manual");
@@ -753,11 +791,15 @@ Read-only: plans which devices to upgrade and in what order. Connects to no devi
   --attended-above N        outages above N installs are attended, one per wave (default ${DEFAULT_OPTIONS.attendedAbove})
   --waves-per-night N       automatic waves per night (default ${DEFAULT_OPTIONS.wavesPerNight})
   --attended-per-night N    attended waves per night (default ${DEFAULT_OPTIONS.attendedPerNight})
-  --canaries-per-board N    leaf canaries per board (default ${DEFAULT_OPTIONS.canariesPerBoard})
-  --canary-nn 227,1934      also use these NNs as canaries (if they're leaves)
-  --attended-nn 2282        always run these NNs' devices attended (e.g. hubs)
-  --exclude-nn 1,2          leave these NNs out
-  --mgmt-nn N               NN the upgrades are run from (default ${DEFAULT_MGMT_NN}; "" for none)
+  --planner-config FILE     named canary / attended / exclude NNs (default FLEET_UPGRADE_PLANNER, else
+                            planner.json next to this script)
+  --no-planner-config       don't read one
+  --canaries-per-board N    leaf canaries per board (default: planner.json's, else ${DEFAULT_OPTIONS.canariesPerBoard})
+  --canary-nn 227,1934      add canaries for this plan (if they're leaves)
+  --attended-nn 2282        add NNs whose devices are always attended (e.g. hubs)
+  --exclude-nn 1,2          add NNs to leave out
+  --mgmt-nn N               NN the upgrade is run from (default FLEET_MGMT_NN; required; "none" to plan
+                            without, for a plan you only want to read)
   --output-dir DIR          where to write (default: next to the inventory)`;
 
 async function main(): Promise<void> {
@@ -779,7 +821,9 @@ async function main(): Promise<void> {
       "canary-nn": { type: "string" },
       "attended-nn": { type: "string" },
       "exclude-nn": { type: "string" },
-      "mgmt-nn": { type: "string", default: String(DEFAULT_MGMT_NN) },
+      "mgmt-nn": { type: "string" },
+      "planner-config": { type: "string" },
+      "no-planner-config": { type: "boolean", default: false },
       "output-dir": { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     } as const,
@@ -800,6 +844,19 @@ async function main(): Promise<void> {
     if (!Number.isFinite(n) || n < 0) throw new Error(`Not a number: ${value}`);
     return n;
   };
+  const config = withCommandLineNns(
+    args["no-planner-config"]
+      ? emptyPlannerConfig()
+      : loadPlannerConfig(plannerConfigFile(args["planner-config"])),
+    {
+      canaries: numberList(args["canary-nn"]),
+      attended: numberList(args["attended-nn"]),
+      exclude: numberList(args["exclude-nn"]),
+    },
+  );
+  const nnNotes: Record<string, string> = {};
+  for (const list of [config.canaries, config.attended, config.exclude])
+    for (const [nn, why] of list) nnNotes[String(nn)] = why;
   const options: PlanOptions = {
     versions: loadVersionPolicy(versionsFile(args.versions)),
     maxWaveSize: Math.max(1, int(args["max-wave-size"], DEFAULT_OPTIONS.maxWaveSize)),
@@ -810,12 +867,23 @@ async function main(): Promise<void> {
       1,
       int(args["attended-per-night"], DEFAULT_OPTIONS.attendedPerNight),
     ),
-    canariesPerBoard: int(args["canaries-per-board"], DEFAULT_OPTIONS.canariesPerBoard),
-    canaryNns: numberList(args["canary-nn"]),
-    attendedNns: numberList(args["attended-nn"]),
-    excludeNns: numberList(args["exclude-nn"]),
-    mgmtNns: numberList(args["mgmt-nn"]),
+    canariesPerBoard: int(
+      args["canaries-per-board"],
+      config.canariesPerBoard ?? DEFAULT_OPTIONS.canariesPerBoard,
+    ),
+    canaryNns: [...config.canaries.keys()],
+    attendedNns: [...config.attended.keys()],
+    excludeNns: [...config.exclude.keys()],
+    nnNotes,
+    plannerConfig: config.file,
+    mgmtNns: resolveMgmtNns(args["mgmt-nn"]),
   };
+  console.log(
+    `Named NNs: ${config.canaries.size} canaries, ${config.attended.size} attended, ${config.exclude.size} excluded (${config.file})`,
+  );
+  console.log(
+    `Runner at NN ${options.mgmtNns.join(",") || "none (--mgmt-nn none): devices on its path aren't flagged"}`,
+  );
 
   const { file: inventoryPath, devices } = loadInventory(args.inventory, DEFAULT_FLEET_DATA);
   console.log(`Inventory: ${inventoryPath} (${devices.length} devices)`);

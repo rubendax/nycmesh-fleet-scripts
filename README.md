@@ -47,6 +47,10 @@ Create `.env` in the repo root (git-ignored). The tools read it from the current
 MIKROTIK_SSH_USER=
 MIKROTIK_SSH_PASSWORD=
 
+# Where the machine you run the upgrade from joins the mesh (required by the planner, and checked by the
+# runner before it reboots anything). Yours, not someone else's: the plan depends on it.
+FLEET_MGMT_NN=
+
 # MeshDB (read-only): the survey (to skip supernodes/POPs) and the planner (active installs).
 MESHDB_API_TOKEN=
 # MESHDB_BASE_URL=https://db.nycmesh.net
@@ -55,16 +59,19 @@ MESHDB_API_TOKEN=
 # UISP_BASE_URL=
 # UISP_API_TOKEN=
 
-# OSPF LSDB: the OSPF API first, then a router over SSH.
+# OSPF LSDB: the OSPF API first, then a router over SSH if OSPF_LSDB_ROUTERS is set.
 # LSDB_SOURCES=api,router
 # OSPF_API_PREFIX=https://api.andrew.mesh.nycmesh.net/api/v1/ospf/
-# OSPF_LSDB_ROUTERS=10.69.24.81      (where you join the mesh; never a supernode)
+# OSPF_LSDB_ROUTERS=10.69.X.Y      (a router near where you join the mesh; never a supernode)
 
 # Where results go (default: data/ in the repo).
 # FLEET_DATA_DIR=
 
 # Fixed RouterOS versions (default: upgrade/versions.json).
 # FLEET_UPGRADE_VERSIONS=
+
+# Named canary / attended / excluded NNs for the planner (default: upgrade/planner.json).
+# FLEET_UPGRADE_PLANNER=
 ```
 
 Run the tools from a machine on the mesh, from the repo root (every tool takes `--help`):
@@ -83,7 +90,7 @@ Run the tools from a machine on the mesh, from the repo root (every tool takes `
 
 | Source | Used by | Access |
 |---|---|---|
-| OSPF LSDB | survey (what to contact), planner (outage model) | the OSPF API (no login), else `/routing ospf lsa print detail` on `OSPF_LSDB_ROUTERS` over SSH |
+| OSPF LSDB | survey (what to contact), planner (outage model) | the OSPF API (no login), else `/routing ospf lsa print detail` on `OSPF_LSDB_ROUTERS` over SSH, if set |
 | The devices | everything | SSH with the fleet login |
 | MeshDB | survey, planner | `MESHDB_API_TOKEN`; skip with `--no-meshdb` |
 | UISP | planner (optional) | `UISP_*`; skip with `--no-uisp` |
@@ -101,8 +108,8 @@ The planner also takes a saved LSDB (`--lsdb FILE`), so with `--no-meshdb --no-u
 These are built in. Other networks, or running from somewhere else, need them changed:
 
 - Addressing: routers on 10.69.X.Y ↔ NN (`routerIpToNetworkNumber` in `lib/ospf.ts`), WDS on 10.68, LANs in 10.96/11.
-- `DEFAULT_MGMT_NN = 2481` in `upgrade/wave-planner.ts` (where the runner joins the mesh; `--mgmt-nn`).
-- `LSDB_SOURCE_ROUTERS` in `lib/lsdb.ts` (`OSPF_LSDB_ROUTERS`).
+- Per person, in `.env`: `FLEET_MGMT_NN` (where you run the upgrade from) and `OSPF_LSDB_ROUTERS`.
+- The named canary, attended and excluded NNs in [`upgrade/planner.json`](upgrade/planner.json).
 - `SKIPPED_HOSTS` in `survey/fleet-survey.ts`.
 - The fleet's `low-memory.reboot` script threshold (32 MiB, the stager's `--ram-headroom-mib`), and the 03:00–06:00
   upgrade window (runner `--window`).

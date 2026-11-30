@@ -53,6 +53,8 @@
  * --wait-for-window, a run started before the window waits for it to open
  * (only before the first wave, and for at most 12 hours).
  * Attended waves ask for confirmation first (--confirm asks for every wave).
+ * --reboot refuses to run unless FLEET_MGMT_NN matches the NN the plan was
+ * made for (the plan's attended devices depend on where the runner is).
  * Ctrl-C: the wave being rebooted is finished and checked, then the run stops;
  * pressed during a wave's preflight, that wave isn't rebooted.
  *
@@ -90,6 +92,7 @@ import {
 } from "../lib/routeros/parse.ts";
 import type { SshLogin } from "../lib/routeros/readonly-ssh.ts";
 import { type Selection, newestPlan, selectDevices } from "./plan.ts";
+import { checkRunnerLocation } from "./planner-config.ts";
 import {
   type LocalPackage,
   extraPackageNames,
@@ -1195,6 +1198,14 @@ async function main(): Promise<void> {
   const password = process.env.MIKROTIK_SSH_PASSWORD;
   if (!username || !password)
     throw new Error("MIKROTIK_SSH_USER and MIKROTIK_SSH_PASSWORD are required");
+
+  // The plan flags devices on the runner's path as attended; that's only right from the plan's NN.
+  const location = checkRunnerLocation(plan.options.mgmtNns);
+  if (location?.problem) {
+    if (args.reboot) throw new Error(location.problem);
+    console.warn(`WARNING (a --reboot run would refuse): ${location.problem}`);
+  }
+  if (location?.warning) console.warn(`WARNING: ${location.warning}`);
 
   const mode = args.reboot ? "reboot" : "dry-run";
   const outDir = path.resolve(
