@@ -1,0 +1,27 @@
+{
+  "_help": [
+    "The RouterOS versions the upgrade tools treat as fixed, and what they install.",
+    "Edit this file for a new advisory; every tool (plan, stage, upgrade, check, survey/vuln-report.py) reads it.",
+    "To use another file, pass --versions FILE or set FLEET_UPGRADE_VERSIONS=FILE.",
+    "v6.fixed: lowest fixed v6 version; anything below it is upgraded to v6.target.",
+    "v7.fixed: per release line, the lowest fixed version on that line. A line not listed is vulnerable,",
+    "  unless it's at or above v7.allFixedFrom (null: only the listed lines are fixed).",
+    "Pre-releases (beta / rc) always count as vulnerable.",
+    "When combining advisories, take the highest fixed version per line across all of them."
+  ],
+  "advisories": [
+    "Sept 2026 SSH / bandwidth-test / WebFig CVEs (CVE-2026-67276, -67277, -67278, -67279, -67281, -86060): v6 6.49.21, 7.23.6, 7.24.3, 7.25",
+    "CVE-2026-84411, WebFig HTTP body underflow: v6 6.49.23, 7.23.8, 7.24"
+  ],
+  "v6": {
+    "fixed": "6.49.23",
+    "target": "6.49.23"
+  },
+  "v7": {
+    "fixed": {
+      "7.23": "7.23.8",
+      "7.24": "7.24.3"
+    },
+    "allFixedFrom": "7.25"
+  }
+}

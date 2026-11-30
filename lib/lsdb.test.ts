@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import type { ReadOnlyCommand, ReadOnlySession } from "../fleet-survey/readonly-ssh.ts";
 import { fetchLiveLsdb, lsdbRouters, lsdbSources, parseLsaDetail, readRouterLsas } from "./lsdb.ts";
 import { type Lsdb, lsdbFromRouterOsLsas } from "./ospf.ts";
+import type { ReadOnlyCommand, ReadOnlySession } from "./routeros/readonly-ssh.ts";
 
 const routerLsas = (count: number) =>
   Array.from({ length: count }, (_, i) => ({

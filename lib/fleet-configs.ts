@@ -4,7 +4,7 @@ import path from "node:path";
 import { type RouterExportFacts, exportFacts, parseExport } from "./routeros-export.ts";
 
 // The newest `/export` of every MikroTik device the fleet survey and fleet
-// tools saved under data/ (see fleet-survey/). Files
+// tools saved under data/ (see survey/). Files
 // are named <nn>-<host>.rsc, in run directories stamped YYYYMMDD-HHMMSS.
 
 export interface FleetDeviceConfig {

@@ -1,0 +1,771 @@
+/**
+ * Fleet survey: which MikroTik hardware runs where, on which RouterOS version,
+ * and how each device is configured (its /export; --no-exports to skip).
+ *
+ * Targets:
+ * - every OSPF router in the live LSDB that has a 10.69 management address,
+ *   except exits and nodes MeshDB lists as Supernode or POP (with
+ *   --include-core, those too; such runs go to core-<stamp>/, so the upgrade
+ *   tools, which take the newest <stamp>/ inventory, never plan from them);
+ * - MikroTik devices those routers see as IP neighbours (MNDP) on a 10.x
+ *   address outside 10.68/10.69, such as bridged 60 GHz and 5 GHz radios.
+ *   Neighbours aren't followed any further.
+ *
+ * All device access goes through lib/routeros/readonly-ssh.ts, which can only send a fixed
+ * list of print/export commands. Devices are de-duplicated by serial number.
+ *
+ * Output (git-ignored, see lib/data-dir.ts): data/<stamp>/
+ *   inventory.json   one record per device, errors included
+ *   inventory.csv    the same, flattened
+ *   summary.md       counts by model, RouterOS version and radio stack
+ *   exports/<model>/<nn>-<host>.rsc   unless --no-exports
+ *
+ * Usage (from the repo root, with .env present):
+ *   pnpm survey:fleet --targets-only           # list what would be contacted, connect to nothing
+ *   pnpm survey:fleet --nn 227,1932            # a few nodes first
+ *   pnpm survey:fleet                          # everything
+ *   pnpm survey:fleet --no-exports             # inventory only (versions, boards), no configs
+ *   pnpm survey:fleet --include-core --nn 227,713 --workers 1  # core routers
+ */
+
+import {
+  appendFileSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
+import { formatStamp } from "../lib/files.ts";
+import { fetchLiveLsdb } from "../lib/lsdb.ts";
+import { buildTopology } from "../lib/ospf.ts";
+import {
+  fileSafe,
+  looksLikeCommandError,
+  nnFromLanAddress,
+  parseKeyValuePrint,
+  parseTerse,
+  radioStacks,
+  rosMajorVersion,
+} from "../lib/routeros/parse.ts";
+import {
+  type ReadOnlySession,
+  type SshLogin,
+  openReadOnlySession,
+} from "../lib/routeros/readonly-ssh.ts";
+
+const DEFAULT_OUT = FLEET_DATA_DIR;
+
+const CONNECT_TIMEOUT_SEC = 20;
+const PRINT_TIMEOUT_SEC = 25;
+const EXPORT_TIMEOUT_SEC = 120;
+const DEVICE_DEADLINE_MS = 240_000;
+
+/**
+ * Devices never contacted, by address: they aren't MikroTik, or are kept unreachable on purpose.
+ * By address rather than NN so that other devices at the same node are still surveyed
+ * (NN730 has a FS switch on 10.69.7.30, but its CCR2004 on 10.69.7.130 needs surveying).
+ */
+export const SKIPPED_HOSTS: ReadonlyMap<string, string> = new Map([
+  ["10.69.0.11", "NN11 core: Juniper"],
+  ["10.69.7.30", "NN730: FS switch"],
+  ["10.69.9.99", "NN999 core: unreachable on purpose"],
+  ["10.69.19.34", "NN1934 core: Juniper"],
+  ["10.69.3.63", "NN363: unreachable on purpose"],
+  ["10.69.3.23", "NN323: Cisco switch"],
+  ["10.69.3.183", "NN383: pfSense router"],
+  // A member's hAP lite ("MeshParent") on NN2282-core's ether4; it announces itself over MNDP.
+  ["10.98.58.181", "NN2282: member device (laundry room)"],
+]);
+
+// ── Types ─────────────────────────────────────────────────────────────────
+
+export interface Target {
+  host: string;
+  /** NN the device belongs to: the router's, or the one its LAN address implies. */
+  nn: number | null;
+  kind: "router" | "neighbor";
+  /** Router that saw this neighbour, and on which interface. */
+  via?: string;
+  viaInterface?: string;
+}
+
+export interface NeighborSeen {
+  address: string;
+  /** MAC of the interface the neighbour announced itself from. */
+  macAddress?: string;
+  identity: string;
+  platform: string;
+  board: string;
+  version: string;
+  interface: string;
+}
+
+export interface DeviceRecord extends Target {
+  ok: boolean;
+  error?: string;
+  identity?: string;
+  model?: string;
+  boardName?: string;
+  serial?: string;
+  architecture?: string;
+  cpu?: string;
+  rosVersion?: string;
+  rosMajor?: number | null;
+  firmware?: string;
+  uptime?: string;
+  packages?: { name: string; version: string; disabled: boolean }[];
+  interfaces?: {
+    name: string;
+    type: string;
+    disabled: boolean;
+    running: boolean;
+    macAddress?: string;
+    comment?: string;
+  }[];
+  interfaceTypes?: Record<string, number>;
+  radioStacks?: string[];
+  neighbors?: NeighborSeen[];
+  exportFile?: string;
+  exportError?: string;
+  durationMs?: number;
+}
+
+// ── Device scan ───────────────────────────────────────────────────────────
+
+async function surveyDevice(
+  target: Target,
+  login: SshLogin,
+  options: { exports: boolean; outDir: string },
+): Promise<DeviceRecord> {
+  const started = Date.now();
+  const record: DeviceRecord = { ...target, ok: false };
+  let session: ReadOnlySession | null = null;
+  try {
+    session = await openReadOnlySession(target.host, login, CONNECT_TIMEOUT_SEC);
+    const s = session;
+
+    record.identity = parseKeyValuePrint(await s.run("identity", PRINT_TIMEOUT_SEC)).name;
+
+    const resource = parseKeyValuePrint(await s.run("resource", PRINT_TIMEOUT_SEC));
+    // Only RouterOS answers with a version and board name: send nothing more to anything else.
+    if (!resource.version || !resource["board-name"]) {
+      throw new Error("not RouterOS (no version / board-name in /system resource print)");
+    }
+    record.boardName = resource["board-name"];
+    record.architecture = resource["architecture-name"];
+    record.cpu = resource.cpu;
+    record.rosVersion = resource.version;
+    record.rosMajor = rosMajorVersion(resource.version);
+    record.uptime = resource.uptime;
+
+    const routerboard = parseKeyValuePrint(await s.run("routerboard", PRINT_TIMEOUT_SEC));
+    record.model = routerboard.model || resource["board-name"];
+    record.serial = routerboard["serial-number"];
+    record.firmware = routerboard["current-firmware"];
+
+    record.packages = parseTerse(await s.run("packages", PRINT_TIMEOUT_SEC)).map((p) => ({
+      name: p.fields.name ?? "",
+      version: p.fields.version ?? "",
+      disabled: p.flags.includes("X") || p.fields.disabled === "true",
+    }));
+
+    record.interfaces = parseTerse(await s.run("interfaces", PRINT_TIMEOUT_SEC)).map((i) => ({
+      name: i.fields.name ?? "",
+      type: i.fields.type ?? "",
+      disabled: i.flags.includes("X") || i.fields.disabled === "true",
+      running: i.flags.includes("R") || i.fields.running === "true",
+      ...(i.fields["mac-address"] ? { macAddress: i.fields["mac-address"] } : {}),
+      ...(i.fields.comment ? { comment: i.fields.comment } : {}),
+    }));
+    record.interfaceTypes = {};
+    for (const { type } of record.interfaces) {
+      record.interfaceTypes[type] = (record.interfaceTypes[type] ?? 0) + 1;
+    }
+    record.radioStacks = radioStacks(Object.keys(record.interfaceTypes));
+
+    // Every device's neighbours, not just routers': they're how the web app's
+    // on-site tools work out which devices are cabled together at a building.
+    // Only routers' neighbours are followed (see neighborTargets).
+    record.neighbors = parseTerse(await s.run("neighbors", PRINT_TIMEOUT_SEC)).map((n) => ({
+      address: n.fields.address4 || n.fields.address || "",
+      macAddress: n.fields["mac-address"] ?? "",
+      identity: n.fields.identity ?? "",
+      platform: n.fields.platform ?? "",
+      board: n.fields.board ?? "",
+      version: n.fields.version ?? "",
+      interface: n.fields.interface ?? "",
+    }));
+
+    record.ok = true;
+
+    if (options.exports) {
+      try {
+        let config: string;
+        if (record.rosMajor === 6) {
+          config = await s.run("exportV6", EXPORT_TIMEOUT_SEC);
+          if (looksLikeCommandError(config)) {
+            config = await s.run("exportV6Compact", EXPORT_TIMEOUT_SEC);
+          }
+        } else {
+          config = await s.run("exportV7", EXPORT_TIMEOUT_SEC);
+        }
+        if (looksLikeCommandError(config)) throw new Error(config.trim().split("\n")[0]);
+        const dir = path.join(
+          options.outDir,
+          "exports",
+          fileSafe(record.boardName ?? record.model ?? "unknown"),
+        );
+        mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, `${record.nn ?? "nn-unknown"}-${target.host}.rsc`);
+        writeFileSync(file, config);
+        // Some RouterOS 7 releases print identity in a form the parser misreads; the export is exact.
+        const exported = /^\/system identity set name=("(?:[^"\\]|\\.)*"|\S+)/m.exec(config);
+        if (exported) record.identity = exported[1].replace(/^"|"$/g, "");
+        record.exportFile = path.relative(options.outDir, file);
+      } catch (error) {
+        record.exportError = message(error);
+      }
+    }
+  } catch (error) {
+    record.error = message(error);
+  } finally {
+    session?.close();
+    record.durationMs = Date.now() - started;
+  }
+  return record;
+}
+
+function withDeadline<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${what}: gave up after ${ms / 1000}s`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * MikroTik neighbours of a router worth surveying on their own: only those on a
+ * node LAN (10.96/11), whose NN the address gives, so exclusions always apply.
+ * Neighbours on 10.68/10.69 or on 10.70 link addresses are other nodes' OSPF
+ * routers, which the LSDB already lists under their own NN.
+ */
+export function neighborTargets(router: DeviceRecord): Target[] {
+  return (router.neighbors ?? []).flatMap((n): Target[] => {
+    const address = n.address.trim();
+    const nn = nnFromLanAddress(address);
+    if (!/mikrotik/i.test(n.platform) || nn === null) return [];
+    // SwOS switches (CSS…, version 2.x) announce themselves as MikroTik but have no SSH.
+    const major = rosMajorVersion(n.version);
+    if (/^CSS/i.test(n.board) || (major !== null && major < 6)) return [];
+    return [
+      {
+        host: address,
+        nn,
+        kind: "neighbor",
+        via: router.host,
+        viaInterface: n.interface,
+      },
+    ];
+  });
+}
+
+// ── Pool ──────────────────────────────────────────────────────────────────
+
+async function runPool<T>(
+  initial: T[],
+  workers: number,
+  handle: (item: T, enqueue: (item: T) => void) => Promise<void>,
+): Promise<void> {
+  const queue = [...initial];
+  let active = 0;
+  await new Promise<void>((resolve, reject) => {
+    const next = () => {
+      if (queue.length === 0 && active === 0) return resolve();
+      while (active < workers && queue.length > 0) {
+        const item = queue.shift() as T;
+        active += 1;
+        handle(item, (extra) => queue.push(extra))
+          .then(() => {
+            active -= 1;
+            next();
+          })
+          .catch(reject);
+      }
+    };
+    next();
+  });
+}
+
+// ── Output ────────────────────────────────────────────────────────────────
+
+const CSV_COLUMNS = [
+  "nn",
+  "host",
+  "kind",
+  "via",
+  "via_interface",
+  "ok",
+  "identity",
+  "model",
+  "board_name",
+  "architecture",
+  "ros_version",
+  "firmware",
+  "radio_stacks",
+  "interface_types",
+  "serial",
+  "export_file",
+  "error",
+] as const;
+
+function csvCell(value: unknown): string {
+  const text = value === undefined || value === null ? "" : String(value);
+  return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function toCsv(records: DeviceRecord[]): string {
+  const rows = records.map((r) =>
+    [
+      r.nn,
+      r.host,
+      r.kind,
+      r.via,
+      r.viaInterface,
+      r.ok,
+      r.identity,
+      r.model,
+      r.boardName,
+      r.architecture,
+      r.rosVersion,
+      r.firmware,
+      r.radioStacks?.join(" "),
+      Object.entries(r.interfaceTypes ?? {})
+        .map(([type, count]) => `${type}:${count}`)
+        .join(" "),
+      r.serial,
+      r.exportFile,
+      r.error ?? r.exportError,
+    ]
+      .map(csvCell)
+      .join(","),
+  );
+  return `${[CSV_COLUMNS.join(","), ...rows].join("\n")}\n`;
+}
+
+function countBy<T>(items: T[], key: (item: T) => string): [string, number][] {
+  const counts = new Map<string, number>();
+  for (const item of items) counts.set(key(item), (counts.get(key(item)) ?? 0) + 1);
+  return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+}
+
+function table(title: string, rows: [string, number][]): string {
+  return [
+    `## ${title}`,
+    "",
+    "| | Count |",
+    "|---|---:|",
+    ...rows.map(([k, n]) => `| ${k} | ${n} |`),
+    "",
+  ].join("\n");
+}
+
+function summarize(records: DeviceRecord[], notes: string[]): string {
+  const ok = records.filter((r) => r.ok);
+  const failed = records.filter((r) => !r.ok);
+  const lines = [
+    `# Fleet survey ${new Date().toISOString()}`,
+    "",
+    ...notes.map((note) => `- ${note}`),
+    `- Reached ${ok.length} devices (${ok.filter((r) => r.kind === "router").length} routers, ${ok.filter((r) => r.kind === "neighbor").length} neighbours); ${failed.length} unreachable or failed.`,
+    `- Exports saved: ${ok.filter((r) => r.exportFile).length}; export errors: ${ok.filter((r) => r.exportError).length}.`,
+    "",
+    table(
+      "Board (board-name; the model string varies with firmware)",
+      countBy(ok, (r) => r.boardName ?? r.model ?? "?"),
+    ),
+    table(
+      "RouterOS major version",
+      countBy(ok, (r) => `v${r.rosMajor ?? "?"}`),
+    ),
+    table(
+      "Board × RouterOS version",
+      countBy(ok, (r) => `${r.boardName ?? r.model ?? "?"} — ${r.rosVersion ?? "?"}`),
+    ),
+    table(
+      "Board × role (router = runs OSPF)",
+      countBy(ok, (r) => `${r.boardName ?? r.model ?? "?"} — ${r.kind}`),
+    ),
+    table(
+      "Radio stack",
+      countBy(ok, (r) => r.radioStacks?.join("+") || "none"),
+    ),
+    table(
+      "Architecture",
+      countBy(ok, (r) => r.architecture ?? "?"),
+    ),
+    table(
+      "Failures",
+      countBy(failed, (r) => (r.error ?? "?").replace(/\b\d+\.\d+\.\d+\.\d+\b/g, "<ip>")),
+    ),
+  ];
+  return lines.join("\n");
+}
+
+// ── Run state (progress file, retry) ──────────────────────────────────────
+
+/** Options a run was started with, saved so --retry repeats the same selection. */
+interface RunOptions {
+  nn: number[];
+  excludeNn: number[];
+  max: number | null;
+  exports: boolean;
+  noNeighbors: boolean;
+  /** Also survey exits, Supernodes and POPs. Absent in runs from before the option existed. */
+  includeCore?: boolean;
+}
+
+/** Every record of a run, latest per host: inventory.json, or progress.jsonl if the run never finished. */
+export function loadRunRecords(dir: string): DeviceRecord[] {
+  const inventory = path.join(dir, "inventory.json");
+  const progress = path.join(dir, "progress.jsonl");
+  const byHost = new Map<string, DeviceRecord>();
+  if (existsSync(progress)) {
+    for (const line of readFileSync(progress, "utf-8").split("\n")) {
+      if (!line.trim()) continue;
+      const record = JSON.parse(line) as DeviceRecord;
+      byHost.set(record.host, record);
+    }
+  } else if (existsSync(inventory)) {
+    for (const record of JSON.parse(readFileSync(inventory, "utf-8")) as DeviceRecord[]) {
+      byHost.set(record.host, record);
+    }
+  }
+  return [...byHost.values()];
+}
+
+/** Whether a previous result is worth another try. */
+export function needsRetry(record: DeviceRecord, wantExports: boolean): boolean {
+  return !record.ok || (wantExports && !record.exportFile);
+}
+
+/** Drops records of devices already seen under another address (same serial number). */
+export function dedupeBySerial(records: DeviceRecord[]): DeviceRecord[] {
+  const seen = new Set<string>();
+  return [...records]
+    .sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "router" ? -1 : 1))
+    .filter((r) => {
+      if (!r.serial) return true;
+      if (seen.has(r.serial)) return false;
+      seen.add(r.serial);
+      return true;
+    });
+}
+
+function formatDuration(ms: number): string {
+  const s = Math.round(ms / 1000);
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────
+
+const HELP = [
+  "pnpm survey:fleet [options]",
+  "  --targets-only     list the routers that would be contacted, then stop",
+  "  --nn 1,2,3         only these NNs (and the neighbours their routers see)",
+  "  --exclude-nn 4,5   never contact these NNs",
+  "  --max N            at most N routers",
+  "  --workers N        devices surveyed at once (default 8)",
+  "  --no-exports       don't save each device's /export (saved by default; the",
+  "                     fleet tools read their targets and identities from them)",
+  "  --no-neighbors     routers only",
+  "  --include-core     also survey exits, Supernodes and POPs (skipped by default);",
+  "                     the run goes to core-<stamp>/ so upgrade planning ignores it",
+  `  --out DIR          output root (default ${DEFAULT_OUT})`,
+  "  --retry RUN_DIR    finish an earlier run in place: re-survey what failed (or",
+  "                     whose export failed) and anything it never reached, with",
+  "                     that run's options. --workers may be changed.",
+].join("\n");
+
+async function main(): Promise<void> {
+  const { values: args } = parseArgs({
+    options: {
+      nn: { type: "string" },
+      "exclude-nn": { type: "string" },
+      max: { type: "string" },
+      workers: { type: "string" },
+      // Exports are the default; --exports is still accepted so older commands keep working.
+      exports: { type: "boolean", default: false },
+      "no-exports": { type: "boolean", default: false },
+      "no-neighbors": { type: "boolean", default: false },
+      "include-core": { type: "boolean", default: false },
+      "targets-only": { type: "boolean", default: false },
+      out: { type: "string" },
+      retry: { type: "string" },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+  if (args.help) {
+    console.log(HELP);
+    return;
+  }
+
+  const parseNns = (value?: string) =>
+    (value ?? "")
+      .split(",")
+      .map((v) => Number.parseInt(v.trim(), 10))
+      .filter(Number.isFinite);
+
+  // A retry reuses the original run's folder and options.
+  const retryDir = args.retry ? path.resolve(args.retry) : null;
+  let options: RunOptions;
+  if (retryDir) {
+    const saved = path.join(retryDir, "run.json");
+    if (!existsSync(saved)) throw new Error(`${saved} not found; is ${retryDir} a survey run?`);
+    options = JSON.parse(readFileSync(saved, "utf-8")) as RunOptions;
+  } else {
+    options = {
+      nn: parseNns(args.nn),
+      excludeNn: parseNns(args["exclude-nn"]),
+      max: Number.parseInt(args.max ?? "", 10) || null,
+      exports: !args["no-exports"],
+      noNeighbors: Boolean(args["no-neighbors"]),
+      includeCore: Boolean(args["include-core"]),
+    };
+  }
+  const workers = Number.parseInt(args.workers ?? "", 10) || 8;
+
+  const outDir = args["targets-only"]
+    ? null
+    : (retryDir ??
+      path.join(
+        args.out ? path.resolve(args.out) : DEFAULT_OUT,
+        `${options.includeCore ? "core-" : ""}${formatStamp(new Date())}`,
+      ));
+  if (outDir) mkdirSync(outDir, { recursive: true });
+  const logFile = outDir ? path.join(outDir, "survey.log") : null;
+  const log = (line: string) => {
+    console.log(line);
+    if (logFile) appendFileSync(logFile, `${new Date().toISOString()} ${line}\n`);
+  };
+  if (retryDir) log(`\n=== Retry of ${retryDir} with options ${JSON.stringify(options)} ===`);
+
+  try {
+    process.loadEnvFile(".env");
+  } catch {
+    // No .env; rely on the shell environment.
+  }
+  const username = process.env.MIKROTIK_SSH_USER;
+  const password = process.env.MIKROTIK_SSH_PASSWORD;
+  if (!username || !password)
+    throw new Error("MIKROTIK_SSH_USER and MIKROTIK_SSH_PASSWORD are required");
+  const login: SshLogin = { username, password };
+  const { getAllNodes } = await import("../lib/meshdb.ts");
+
+  const onlyNns = new Set(options.nn);
+  const excludeNns = new Set(options.excludeNn);
+
+  log("Fetching the OSPF LSDB and MeshDB nodes...");
+  const [{ lsdb, source: lsdbSource }, nodes] = await Promise.all([fetchLiveLsdb(), getAllNodes()]);
+  log(`OSPF LSDB from ${lsdbSource}`);
+  const topology = buildTopology(lsdb);
+
+  // Supernodes and POPs carry too much to touch casually, and aren't what member templates are
+  // for: they're only surveyed when asked for (--include-core).
+  if (!options.includeCore) {
+    for (const node of nodes) {
+      if ((node.type === "Supernode" || node.type === "POP") && node.network_number != null) {
+        excludeNns.add(node.network_number);
+      }
+    }
+    for (const router of topology.routers.values()) {
+      if (router.isExit && router.nn !== null) excludeNns.add(router.nn);
+    }
+  }
+
+  const allowed = (nn: number | null) =>
+    nn === null
+      ? onlyNns.size === 0
+      : !excludeNns.has(nn) && (onlyNns.size === 0 || onlyNns.has(nn));
+
+  const routers: Target[] = [...topology.routers.values()]
+    .filter(
+      (r) =>
+        r.mgmtIp &&
+        r.nn !== null &&
+        !SKIPPED_HOSTS.has(r.mgmtIp) &&
+        (options.includeCore || !r.isExit) &&
+        allowed(r.nn),
+    )
+    .map((r) => ({ host: r.mgmtIp as string, nn: r.nn, kind: "router" as const }))
+    .slice(0, options.max ?? Number.POSITIVE_INFINITY);
+
+  const notes = [
+    `${topology.routers.size} routers in the LSDB; ${routers.length} selected.`,
+    options.includeCore
+      ? `Excluded: ${excludeNns.size} NNs (--exclude-nn); exits, Supernodes and POPs included.`
+      : `Excluded: ${excludeNns.size} NNs (Supernodes, POPs, exits and --exclude-nn).`,
+    `Never contacted (SKIPPED_HOSTS): ${[...SKIPPED_HOSTS].map(([host, why]) => `${host} (${why})`).join(", ")}.`,
+  ];
+  for (const note of notes) log(note);
+
+  if (args["targets-only"] || !outDir) {
+    for (const r of routers) console.log(`  NN ${r.nn}\t${r.host}`);
+    console.log(`Excluded NNs: ${[...excludeNns].sort((a, b) => a - b).join(", ")}`);
+    return;
+  }
+
+  // What to survey: everything, or on a retry, what failed plus what was never reached.
+  const records: DeviceRecord[] = [];
+  let targets: Target[] = routers;
+  const queued = new Set<string>();
+  if (retryDir) {
+    const previous = loadRunRecords(retryDir);
+    // Neighbours are retried only if the current rules would still follow them.
+    const eligibleNeighbors = new Set(
+      previous
+        .filter((r) => r.ok && r.kind === "router")
+        .flatMap((r) => neighborTargets(r).map((t) => t.host)),
+    );
+    const dropped = previous.filter(
+      (r) => !r.ok && r.kind === "neighbor" && !eligibleNeighbors.has(r.host),
+    );
+    const retry = previous.filter(
+      (r) =>
+        needsRetry(r, options.exports) &&
+        allowed(r.nn) &&
+        !SKIPPED_HOSTS.has(r.host) &&
+        !dropped.includes(r),
+    );
+    const kept = previous.filter(
+      (r) => !retry.includes(r) && !dropped.includes(r) && !SKIPPED_HOSTS.has(r.host),
+    );
+    if (dropped.length > 0) {
+      log(
+        `Dropping ${dropped.length} failed neighbours the survey no longer follows (e.g. SwOS switches).`,
+      );
+    }
+    const previousHosts = new Set(previous.map((r) => r.host));
+    const unreached = routers.filter((r) => !previousHosts.has(r.host));
+    records.push(...kept);
+    for (const r of previous) queued.add(r.host);
+    targets = [
+      ...retry.map(
+        ({ host, nn, kind, via, viaInterface }): Target => ({
+          host,
+          nn,
+          kind,
+          ...(via ? { via } : {}),
+          ...(viaInterface ? { viaInterface } : {}),
+        }),
+      ),
+      ...unreached,
+    ];
+    if (existsSync(path.join(retryDir, "inventory.json"))) {
+      copyFileSync(
+        path.join(retryDir, "inventory.json"),
+        path.join(retryDir, `inventory.before-retry-${formatStamp(new Date())}.json`),
+      );
+    }
+    log(
+      `Keeping ${kept.length} earlier results; retrying ${retry.length} failed and ${unreached.length} never reached.`,
+    );
+  } else {
+    writeFileSync(path.join(outDir, "run.json"), `${JSON.stringify(options, null, 2)}\n`);
+  }
+  for (const t of targets) queued.add(t.host);
+
+  const progressFile = path.join(outDir, "progress.jsonl");
+  log(
+    `Surveying ${targets.length} devices with ${workers} workers${options.exports ? ", saving exports" : ""}. Output: ${outDir}`,
+  );
+  log(`Interrupted or partly failed? Finish it with: pnpm survey:fleet --retry ${outDir}`);
+
+  const start = Date.now();
+  const total = () => targets.length + added;
+  let added = 0;
+  let done = 0;
+  let ok = 0;
+  let failed = 0;
+  let exportsSaved = 0;
+  let exportErrors = 0;
+
+  const status = () => {
+    const elapsed = Date.now() - start;
+    const eta = done > 0 ? formatDuration((elapsed / done) * (total() - done)) : "?";
+    return `${done}/${total()} done · ${ok} ok · ${failed} failed${options.exports ? ` · ${exportsSaved} exports (${exportErrors} failed)` : ""} · ${formatDuration(elapsed)} elapsed · ETA ${eta}`;
+  };
+  const heartbeat = setInterval(() => log(`── ${status()}`), 30_000);
+  heartbeat.unref();
+  process.once("SIGINT", () => {
+    log(`\nInterrupted at ${status()}.\nResume with: pnpm survey:fleet --retry ${outDir}`);
+    process.exit(130);
+  });
+
+  await runPool(targets, workers, async (target, enqueue) => {
+    const record = await withDeadline(
+      surveyDevice(target, login, { exports: options.exports, outDir }),
+      DEVICE_DEADLINE_MS,
+      target.host,
+    ).catch((error): DeviceRecord => ({ ...target, ok: false, error: message(error) }));
+    records.push(record);
+    appendFileSync(progressFile, `${JSON.stringify(record)}\n`);
+
+    done += 1;
+    if (record.ok) ok += 1;
+    else failed += 1;
+    if (record.exportFile) exportsSaved += 1;
+    if (record.exportError) exportErrors += 1;
+
+    if (record.kind === "router" && record.ok && !options.noNeighbors) {
+      for (const n of neighborTargets(record)) {
+        if (queued.has(n.host) || SKIPPED_HOSTS.has(n.host) || !allowed(n.nn)) continue;
+        queued.add(n.host);
+        added += 1;
+        enqueue(n);
+      }
+    }
+
+    const line = record.ok
+      ? `${record.model ?? "?"} ${record.rosVersion ?? ""}${record.exportError ? ` (export failed: ${record.exportError})` : ""}`
+      : `FAILED: ${record.error}`;
+    log(
+      `[${done}/${total()}] NN ${record.nn ?? "?"} ${record.host} ${record.kind}: ${line} (${formatDuration(record.durationMs ?? 0)})`,
+    );
+  });
+  clearInterval(heartbeat);
+  log(`── ${status()}`);
+
+  const unique = dedupeBySerial(records);
+  notes.push(
+    `Took ${formatDuration(Date.now() - start)}; ${records.length - unique.length} duplicate devices removed by serial number.`,
+  );
+  unique.sort((a, b) => (a.nn ?? 1e9) - (b.nn ?? 1e9) || a.host.localeCompare(b.host));
+  writeFileSync(path.join(outDir, "inventory.json"), `${JSON.stringify(unique, null, 2)}\n`);
+  writeFileSync(path.join(outDir, "inventory.csv"), toCsv(unique));
+  const summary = summarize(unique, notes);
+  writeFileSync(path.join(outDir, "summary.md"), summary);
+  log(`\n${summary}\nWrote ${outDir}`);
+  const remaining = unique.filter((r) => needsRetry(r, options.exports)).length;
+  if (remaining > 0) {
+    log(`${remaining} devices failed. Try them again with: pnpm survey:fleet --retry ${outDir}`);
+  }
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}

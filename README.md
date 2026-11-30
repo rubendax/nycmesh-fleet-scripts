@@ -2,15 +2,34 @@
 
 Tools for surveying the mesh's MikroTik fleet and changing it safely over SSH: RouterOS upgrades, and a couple of
 fleet-wide config fixes. Every tool that changes devices has a check / dry-run mode, writes everything it does to
-`data/`, and is tested against a fake RouterOS (`fleet-upgrade/fake-routeros.ts`).
+`data/`, and is tested against a fake RouterOS (`lib/routeros/fake-routeros.ts`).
 
 | Folder | What | Changes devices? |
 |---|---|---|
-| [`fleet-survey/`](fleet-survey/) | Inventory of every MikroTik reachable through OSPF: model, RouterOS version, packages, neighbours, `/export` | no: a fixed list of `print`/`export` commands ([`readonly-ssh.ts`](fleet-survey/readonly-ssh.ts)) |
-| [`fleet-upgrade/`](fleet-upgrade/README.md) | RouterOS upgrades in waves: plan, audit, stage, reboot, check | stage and reboot only with explicit flags |
-| [`bridge-filters/`](bridge-filters/) | Enables the template's disabled bridge filter rules | only with `--apply` |
-| [`graphing/`](graphing/) | Adds the template's interface/queue graphing | only with `--apply` |
-| [`lib/`](lib/) | OSPF model, LSDB source, MeshDB and UISP clients, export parser | no |
+| [`survey/`](survey/README.md) | Inventory of every MikroTik reachable through OSPF: model, RouterOS version, packages, neighbours, `/export`; vulnerability report | no |
+| [`audit/`](audit/README.md) | Looks for signs of compromise (rogue users, exploit log lines, unusual scripts) | no |
+| [`upgrade/`](upgrade/README.md) | RouterOS upgrades in waves: plan, stage, reboot, check; fixed versions in `versions.json` | stage and reboot only with explicit flags |
+| [`fixes/`](fixes/README.md) | One-problem config fixes: `meshaddr-accept`, `bridge-filters`, `graphing` | only with `--apply` |
+| [`lib/`](lib/) | Shared code; no tool of its own | `lib/routeros/` is the SSH plumbing the tools use |
+
+## Layout
+
+```
+lib/                  shared code: OSPF model, LSDB source, inventory, MeshDB / UISP clients, export parser
+  routeros/           device access every tool shares: the read-only gate, SSH plumbing, output parsers,
+                      Ctrl-C and exit codes, and the fake RouterOS the tests run against
+survey/  audit/  upgrade/  fixes/<tool>/      the tools
+```
+
+Three rules, checked by [`layout.test.ts`](layout.test.ts):
+
+1. `lib/` imports only `lib/`.
+2. A tool imports only its own folder and `lib/`, never another tool. Any tool can be read, shared or removed
+   on its own.
+3. Only `lib/routeros/` opens SSH connections. Each tool that touches devices has one `*-ssh.ts` holding the
+   fixed list of commands it can send (see [Device access](#device-access)).
+
+Files are kebab-case. Tests sit next to the code (`*.test.ts`).
 
 ## Setup
 
@@ -44,12 +63,21 @@ MESHDB_API_TOKEN=
 # Where results go (default: data/ in the repo).
 # FLEET_DATA_DIR=
 
-# Fixed RouterOS versions (default: fleet-upgrade/versions.json).
+# Fixed RouterOS versions (default: upgrade/versions.json).
 # FLEET_UPGRADE_VERSIONS=
 ```
 
-Run the tools from a machine on the mesh, from the repo root: `pnpm survey:fleet`, `pnpm plan:fleet-upgrade`, and so
-on (`package.json` lists them all; every tool takes `--help`).
+Run the tools from a machine on the mesh, from the repo root (every tool takes `--help`):
+
+| Command | Tool |
+|---|---|
+| `pnpm survey:fleet` | [survey](survey/README.md) |
+| `pnpm vuln-report data/<stamp>` | [vulnerability report](survey/README.md#vulnerability-report) |
+| `pnpm audit:fleet` | [compromise audit](audit/README.md) |
+| `pnpm plan:fleet-upgrade`, `stage:fleet-upgrade`, `upgrade:fleet`, `check:fleet-upgrade` | [upgrade](upgrade/README.md) |
+| `pnpm fix:meshaddr-accept`, `fix:bridge-filters`, `fix:graphing` | [fixes](fixes/README.md) |
+
+`pnpm test`, `pnpm typecheck` and `pnpm lint` check the code.
 
 ## Where the data comes from
 
@@ -59,25 +87,44 @@ on (`package.json` lists them all; every tool takes `--help`).
 | The devices | everything | SSH with the fleet login |
 | MeshDB | survey, planner | `MESHDB_API_TOKEN`; skip with `--no-meshdb` |
 | UISP | planner (optional) | `UISP_*`; skip with `--no-uisp` |
-| RouterOS packages | stager, runner | download into `fleet-upgrade/routeros-binaries/` and check against `SHA256SUMS` |
+| RouterOS packages | stager, runner | download into `upgrade/routeros-binaries/` and check against `SHA256SUMS` |
 
 The planner also takes a saved LSDB (`--lsdb FILE`), so with `--no-meshdb --no-uisp` it needs no network at all.
 
 ## Dependencies
 
-- Runtime: [`ssh2`](https://github.com/mscdex/ssh2) and Node built-ins. MeshDB, UISP and the OSPF API use plain `fetch`.
-- Dev: vitest, TypeScript (type checking only), Biome. `fleet-survey/vuln_report.py` uses only the Python 3 standard library.
+- Runtime: [`ssh2`](https://github.com/mscdex/ssh2) and Node built-ins. MeshDB and the OSPF API use plain `fetch`, UISP Node's `https`.
+- Dev: vitest, TypeScript (type checking only), Biome. `survey/vuln-report.py` uses only the Python 3 standard library.
 
 ## NYC Mesh assumptions
 
 These are built in. Other networks, or running from somewhere else, need them changed:
 
 - Addressing: routers on 10.69.X.Y ↔ NN (`routerIpToNetworkNumber` in `lib/ospf.ts`), WDS on 10.68, LANs in 10.96/11.
-- `DEFAULT_MGMT_NN = 2481` in `fleet-upgrade/wave_planner.ts` (where the runner joins the mesh; `--mgmt-nn`).
+- `DEFAULT_MGMT_NN = 2481` in `upgrade/wave-planner.ts` (where the runner joins the mesh; `--mgmt-nn`).
 - `LSDB_SOURCE_ROUTERS` in `lib/lsdb.ts` (`OSPF_LSDB_ROUTERS`).
-- `SKIPPED_HOSTS` in `fleet-survey/fleet_survey.ts`.
+- `SKIPPED_HOSTS` in `survey/fleet-survey.ts`.
 - The fleet's `low-memory.reboot` script threshold (32 MiB, the stager's `--ram-headroom-mib`), and the 03:00–06:00
   upgrade window (runner `--window`).
+
+## Device access
+
+Every command a tool can send is a fixed string in one file. Nothing read from the network or the command line is
+put into a command, and each module checks the exact string again before sending it.
+
+| File | What it can send |
+|---|---|
+| [`lib/routeros/readonly-ssh.ts`](lib/routeros/readonly-ssh.ts) | prints and exports only (survey, LSDB read). RouterOS 6 exports use `hide-sensitive` |
+| [`audit/audit-ssh.ts`](audit/audit-ssh.ts) | prints and exports only (users, log, scheduler, scripts, services) |
+| [`upgrade/check-ssh.ts`](upgrade/check-ssh.ts) | prints; `/ping` 1.1.1.1 and 8.8.8.8, 3 packets each |
+| [`upgrade/staging-ssh.ts`](upgrade/staging-ssh.ts) | prints; list, upload, read back or delete `routeros-<arch>-<version>.npk` or a separate `<name>-<version>-<arch>.npk` (never a bundled one such as `wireless-…`) |
+| [`upgrade/upgrade-ssh.ts`](upgrade/upgrade-ssh.ts) | prints (including `/ip neighbor print` on a device's neighbours), pings, `/export`, `/system backup save` (one fixed name), `/system reboot`. The only module that can reboot |
+| [`fixes/meshaddr-accept/firewall-ssh.ts`](fixes/meshaddr-accept/firewall-ssh.ts) | prints and exports; with `--apply`, one `/ip firewall filter add` of the meshaddr accept rule |
+| [`fixes/bridge-filters/bridge-filter-ssh.ts`](fixes/bridge-filters/bridge-filter-ssh.ts) | prints, exports, a ping; with `--apply`, enable (and, to undo, disable) the three standard bridge filter rules |
+| [`fixes/graphing/graphing-ssh.ts`](fixes/graphing/graphing-ssh.ts) | prints, exports, a ping; with `--apply`, the two bare `/tool graphing … add`s (and, to undo, their removal) |
+
+[`lib/routeros/ssh-common.ts`](lib/routeros/ssh-common.ts) is the shared connection code; it decides nothing
+about what is sent.
 
 ## Not in git
 

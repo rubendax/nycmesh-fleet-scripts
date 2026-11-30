@@ -153,19 +153,10 @@ data/*
 
 # Fleet tool results: device lists and configs. Never commit.
 data/
-!data/.gitkeep
 
 # RouterOS packages: large binaries from download.mikrotik.com. SHA256SUMS is kept.
-fleet-upgrade/routeros-binaries/*
-!fleet-upgrade/routeros-binaries/SHA256SUMS
-
-.DS_Store
-
-# Fleet tool results: device lists and configs. Never commit.
-data/
-
-# RouterOS packages: large binaries from download.mikrotik.com. SHA256SUMS is kept.
-fleet-upgrade/routeros-binaries/*
-!fleet-upgrade/routeros-binaries/SHA256SUMS
+*.npk
+upgrade/routeros-binaries/*
+!upgrade/routeros-binaries/SHA256SUMS
 
 .DS_Store

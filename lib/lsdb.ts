@@ -4,7 +4,7 @@
  * 1. The OSPF API (OSPF_API_PREFIX, default the public NYC Mesh API): plain
  *    HTTPS, no login. The default.
  * 2. A mesh router over SSH (OSPF_LSDB_ROUTERS, tried in order): one read-only
- *    `print` through fleet-survey/readonly-ssh.ts. Every backbone router holds
+ *    `print` through lib/routeros/readonly-ssh.ts. Every backbone router holds
  *    the same LSDB. For when the API is down (it served an empty LSDB for most
  *    of 2026-11-13). Keep this off supernode routers.
  *
@@ -13,13 +13,13 @@
  * (an empty collector, or a router cut off from the mesh), and the next is tried.
  */
 
-import { parseKeyValuePrint } from "../fleet-survey/parse.ts";
+import { DEFAULT_OSPF_API_PREFIX, type Lsdb, fetchLsdb, lsdbFromRouterOsLsas } from "./ospf.ts";
+import { parseKeyValuePrint } from "./routeros/parse.ts";
 import {
   type ReadOnlySession,
   type SshLogin,
   openReadOnlySession,
-} from "../fleet-survey/readonly-ssh.ts";
-import { DEFAULT_OSPF_API_PREFIX, type Lsdb, fetchLsdb, lsdbFromRouterOsLsas } from "./ospf.ts";
+} from "./routeros/readonly-ssh.ts";
 
 /**
  * NN2481's core (LHG 60G, RouterOS 6): where the server that runs these tools
