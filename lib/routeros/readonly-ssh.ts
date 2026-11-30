@@ -90,6 +90,9 @@ export interface SshLogin {
   password: string;
 }
 
+/** How long a closing session gets to disconnect cleanly before its socket is destroyed. */
+const CLOSE_GRACE_MS = 2_000;
+
 /** An open SSH connection that can only run the read-only commands. */
 export interface ReadOnlySession {
   run(command: ReadOnlyCommand, timeoutSec: number): Promise<string>;
@@ -117,12 +120,22 @@ export function openReadOnlySession(
       settled = true;
       resolve({
         run: (command, timeoutSec) => execOnce(client, host, command, timeoutSec),
-        close: () => client.end(),
+        close: () => {
+          client.end();
+          // A device that stopped answering (e.g. a command timed out) may never
+          // send its FIN. client.end() only half-closes, so the socket can sit in
+          // FIN_WAIT_2 with its readable side open for good, keeping this process
+          // alive after the survey has finished. Give the graceful disconnect a
+          // moment, then force the socket shut.
+          setTimeout(() => client.destroy(), CLOSE_GRACE_MS).unref();
+        },
       });
     });
     client.on("error", (err) => {
       if (!settled) {
         settled = true;
+        // A failed handshake can leave a half-open socket behind; release it.
+        client.destroy();
         const refused = verifier.refused();
         reject(
           refused
