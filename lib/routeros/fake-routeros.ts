@@ -185,7 +185,7 @@ export class FakeRouterOs {
       }
       if (staged) {
         if (!this.failInstall) {
-          const version = /-(\d+\.\d+(?:\.\d+)?)\.npk$/.exec(staged)?.[1] as string;
+          const version = /-(\d+\.\d+(?:\.\d+)?)(?:-[a-z0-9]+)?\.npk$/.exec(staged)?.[1] as string;
           this.version = `${version} (stable)`;
           this.packages = this.installed(version, extras);
         }

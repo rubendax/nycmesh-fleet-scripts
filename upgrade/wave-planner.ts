@@ -20,12 +20,13 @@
  * - A wave only takes devices whose outages are disjoint, and whose joint outage
  *   is no bigger than the sum of their outages (no two devices are each other's
  *   backup). It's capped in size and in installs at risk.
- * - Phases: canary (leaf devices per board, plus named NNs), automatic waves,
- *   attended (outage above --attended-above installs, on the runner's path, or
- *   named; one per wave), and manual (v7, not placeable in OSPF, or unknown
- *   version).
- * - Named NNs (canaries, always-attended, excluded) come from planner.json,
- *   each with a reason; the runner's NN from FLEET_MGMT_NN. See planner-config.ts.
+ * - Phases: canary (leaves, one per board/architecture class per round), automatic
+ *   waves, attended (outage above --attended-above installs, on the runner's
+ *   path, or named; one per wave), and manual (not placeable in OSPF,
+ *   unreachable, unknown version, or no newer fixed target).
+ * - Attended and excluded NNs come from planner.json, each with a reason;
+ *   --canary-nn adds a reachable device for one plan; the runner's NN from
+ *   FLEET_MGMT_NN. See planner-config.ts.
  *
  * Usage (from the repo root, with .env present):
  *   pnpm plan:fleet-upgrade                           # newest inventory in data/
@@ -65,6 +66,7 @@ import {
   describeV7Fixed,
   loadVersionPolicy,
   upgradeNeed,
+  upgradeTarget,
   versionsFile,
 } from "./versions.ts";
 
@@ -84,7 +86,7 @@ export {
 // ── Inputs ────────────────────────────────────────────────────────────────
 
 export interface PlanOptions {
-  /** Fixed versions and the v6 target (versions.json), recorded in the plan. */
+  /** Fixed versions and the v6/v7 targets (versions.json), recorded in the plan. */
   versions: VersionPolicy;
   /** Devices per wave. */
   maxWaveSize: number;
@@ -411,9 +413,9 @@ export function planUpgrade(
       });
     }
 
-    if (need === "vulnerable-v7") {
+    if (need === "upgrade-v7" && !upgradeTarget(device.rosVersion, options.versions)) {
       item.phase = "manual";
-      item.reason = `RouterOS v7: upgrade by hand to ${describeV7Fixed(options.versions)}`;
+      item.reason = `on ${device.rosVersion || "an unreadable version"}: no newer fixed v7 target than ${options.versions.v7.target}`;
     } else if (!anchor) {
       item.phase = "manual";
       item.reason =
@@ -610,9 +612,11 @@ export function planUpgrade(
       for (const e of w.before) {
         if (!done.has(e) && !remaining.has(e) && e.device.phase !== "skip") {
           const laterPhase =
-            e.device.phase === "manual" ? "the manual list" : `the ${e.device.phase} phase`;
+            e.device.phase === "manual"
+              ? `outside this automated run${e.device.reason ? ` (${e.device.reason})` : ""}`
+              : `in the ${e.device.phase} phase`;
           warnings.push(
-            `${w.device.host} (NN ${w.device.nn}, ${phase}) should go after ${e.device.host} (NN ${e.device.nn}), which is in ${laterPhase}`,
+            `${w.device.host} (NN ${w.device.nn}, ${phase}) should go after ${e.device.host} (NN ${e.device.nn}), which is ${laterPhase}; if ${w.device.host} doesn't come back, ${e.device.host} is stranded behind it, not upgraded yet`,
           );
         }
       }
@@ -741,7 +745,7 @@ export function toMarkdown(plan: UpgradePlan): string {
     `- LSDB: ${plan.lsdbUpdated}; installs: ${plan.installsSource}`,
     `- Runner at NN ${plan.options.mgmtNns.join(", ") || "(none: --mgmt-nn none, so devices on the runner's path aren't flagged)"}`,
     `- Named NNs from: ${plan.options.plannerConfig ?? "(not recorded)"}`,
-    `- Versions: v6 below ${plan.options.versions.v6.fixed} → ${plan.options.versions.v6.target}; v7 fixed at ${describeV7Fixed(plan.options.versions)} (by hand). Covers: ${plan.options.versions.advisories.join("; ")}`,
+    `- Versions: v6 below ${plan.options.versions.v6.fixed} → ${plan.options.versions.v6.target}; vulnerable v7 → ${plan.options.versions.v7.target} (fixed at ${describeV7Fixed(plan.options.versions)}). Covers: ${plan.options.versions.advisories.join("; ")}`,
     `- Waves: up to ${plan.options.maxWaveSize} devices and ${plan.options.maxInstallsPerWave} installs at risk; attended above ${plan.options.attendedAbove} installs.`,
     "",
     "| Phase | Devices |",
@@ -848,8 +852,8 @@ Read-only: plans which devices to upgrade and in what order. Connects to no devi
   --no-meshdb               don't fetch installs (every node then counts as 1 install)
   --no-uisp                 don't attach routerless nodes to their AP's node
   --uisp-verify-tls         verify UISP's TLS certificate
-  --versions FILE           fixed versions and v6 target (default FLEET_UPGRADE_VERSIONS, else versions.json
-                            next to this script)
+  --versions FILE           fixed versions and v6/v7 targets (default FLEET_UPGRADE_VERSIONS, else
+                            versions.json next to this script)
   --max-wave-size N         devices per wave (default ${DEFAULT_OPTIONS.maxWaveSize})
   --max-installs-per-wave N installs at risk per wave (default ${DEFAULT_OPTIONS.maxInstallsPerWave})
   --attended-above N        outages above N installs are attended, one per wave (default ${DEFAULT_OPTIONS.attendedAbove})

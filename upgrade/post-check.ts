@@ -24,7 +24,7 @@ import type { SshLogin } from "../lib/routeros/readonly-ssh.ts";
 import { type CheckSession, openCheckSession } from "./check-ssh.ts";
 import { type Selection, newestPlan, selectDevices } from "./plan.ts";
 import { loadKnownMoves } from "./run-upgrade.ts";
-import { planVersionPolicy } from "./versions.ts";
+import { planVersionPolicy, upgradeTarget } from "./versions.ts";
 import type { PlannedDevice, UpgradePlan } from "./wave-planner.ts";
 
 const DEFAULT_FLEET_DATA = FLEET_DATA_DIR;
@@ -91,7 +91,7 @@ export async function checkDevice(
     if (device.identity && identity !== device.identity) {
       row.problems.push(`identity is "${identity}", the plan says "${device.identity}"`);
     }
-    row.upgraded = row.version.startsWith(targetVersion);
+    row.upgraded = targetVersion !== "" && row.version.startsWith(targetVersion);
 
     const route = parseDefaultRoute(await session.run("defaultRoute", PRINT_TIMEOUT_SEC));
     if (route) row.gateway = `${route.gateway}${route.ospf ? " (ospf)" : ""}`;
@@ -173,12 +173,18 @@ async function main(): Promise<void> {
   const planPath = path.resolve(args.plan ?? newestPlan(DEFAULT_FLEET_DATA));
   const plan = JSON.parse(readFileSync(planPath, "utf8")) as UpgradePlan;
   warnIfStale("the plan", planPath, "re-run pnpm plan:fleet-upgrade");
-  const target = planVersionPolicy(plan.options, planPath).v6.target;
+  const policy = planVersionPolicy(plan.options, planPath);
   // Devices the upgrade runner found at another (DHCP) address are checked there.
   const moves = loadKnownMoves(DEFAULT_FLEET_DATA);
-  const devices = selectDevices(plan, selection).map((d) =>
-    moves.has(d.host) ? { ...d, host: moves.get(d.host) as string, keyOf: d.host } : d,
-  );
+  const devices = selectDevices(plan, selection).map((d) => {
+    const targetVersion = upgradeTarget(d.rosVersion, policy) ?? "";
+    const found = moves.has(d.host);
+    return {
+      ...d,
+      targetVersion,
+      ...(found ? { host: moves.get(d.host) as string, keyOf: d.host } : {}),
+    };
+  });
   if (moves.size) console.log(`Moved addresses from earlier runs: ${moves.size}`);
 
   try {
@@ -192,7 +198,9 @@ async function main(): Promise<void> {
     throw new Error("MIKROTIK_SSH_USER and MIKROTIK_SSH_PASSWORD are required");
 
   console.log(`Plan: ${planPath}`);
-  console.log(`Checking ${devices.length} devices → ${target}\n`);
+  console.log(
+    `Checking ${devices.length} devices → v6 ${policy.v6.target}, v7 ${policy.v7.target}\n`,
+  );
   const rows: CheckRow[] = [];
   let next = 0;
   const workers = Math.max(1, Number.parseInt(args.workers, 10) || 8);
@@ -200,7 +208,7 @@ async function main(): Promise<void> {
     Array.from({ length: Math.min(workers, devices.length) }, async () => {
       while (next < devices.length) {
         const device = devices[next++];
-        const row = await checkDevice(device, { username, password }, target);
+        const row = await checkDevice(device, { username, password }, device.targetVersion);
         rows.push(row);
         console.log(
           `  ${row.ok ? (row.upgraded ? "ok  " : "old ") : "FAIL"} NN ${String(row.nn).padEnd(5)} ${row.host.padEnd(15)} ${row.identity.padEnd(28)} ${row.version.padEnd(17)} up ${fmtUptime(row.uptimeSec).padEnd(7)} gw ${row.gateway.padEnd(20)} ${row.internet}${row.problems.length ? ` — ${row.problems.join("; ")}` : ""}`,

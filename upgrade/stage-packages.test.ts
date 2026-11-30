@@ -37,7 +37,6 @@ const pkg = (arch: string, size = 12 * MiB): LocalPackage => ({
 });
 const packages = [pkg("mipsbe"), pkg("arm")];
 const checkOptions: CheckOptions = {
-  targetVersion: "6.49.23",
   versions: TEST_VERSIONS,
   spaceMargin: 512 * 1024,
   ramHeadroom: 32 * MiB,
@@ -304,15 +303,13 @@ describe("stageDevice against a fake RouterOS", () => {
     const result = await run("unstage", { removeStale: true });
     expect(result.outcome).toBe("unstaged");
     expect(result.notes).toEqual([
-      "left alone: routeros-7.20-arm.npk",
       "left alone: wireless-7.20-arm.npk",
-      "deleted routeros-mipsbe-6.49.19.npk",
+      "deleted routeros-mipsbe-6.49.19.npk, routeros-7.20-arm.npk",
     ]);
     expect(fake.files.has("/routeros-mipsbe-6.49.19.npk")).toBe(false);
-    expect(fake.files.has("/routeros-7.20-arm.npk")).toBe(true);
+    expect(fake.files.has("/routeros-7.20-arm.npk")).toBe(false);
     expect(fake.files.has("/wireless-7.20-arm.npk")).toBe(true);
     expect(fake.files.has("/pre-mgmt-ip-change.backup")).toBe(true);
-    fake.files.delete("/routeros-7.20-arm.npk");
     fake.files.delete("/wireless-7.20-arm.npk");
   });
 
@@ -405,7 +402,7 @@ describe("RouterOS 7", () => {
   const v7 = (name: string, arch: string, extra?: string): LocalPackage => ({
     name,
     arch,
-    version: "7.24.6",
+    version: "7.24.7",
     path: "",
     size: 12 * MiB,
     sha256: "a".repeat(64),
@@ -413,9 +410,9 @@ describe("RouterOS 7", () => {
   });
   const v7Packages = [
     ...packages,
-    v7("routeros-7.24.6-mipsbe.npk", "mipsbe"),
-    v7("wireless-7.24.6-mipsbe.npk", "mipsbe", "wireless"),
-    v7("routeros-7.24.6-arm64.npk", "arm64"),
+    v7("routeros-7.24.7-mipsbe.npk", "mipsbe"),
+    v7("wireless-7.24.7-mipsbe.npk", "mipsbe", "wireless"),
+    v7("routeros-7.24.7-arm64.npk", "arm64"),
   ];
   const omniV7 = (o: Partial<DeviceFacts> = {}) =>
     facts({
@@ -425,25 +422,25 @@ describe("RouterOS 7", () => {
       ...o,
     });
   const checkV7 = (f: Partial<DeviceFacts> = {}, o: Partial<CheckOptions> = {}) =>
-    checkDevice(planned, omniV7(f), v7Packages, { ...checkOptions, targetV7: "7.24.6", ...o });
+    checkDevice(planned, omniV7(f), v7Packages, { ...checkOptions, ...o });
 
   it("accepts v7 package names, still refusing everything else", () => {
     for (const ok of [
-      "routeros-7.24.6-arm64.npk",
-      "routeros-7.24.6-mipsbe.npk",
-      "wireless-7.24.6-mipsbe.npk",
-      "wifi-qcom-7.24.6-arm.npk",
-      "tr069-client-7.24.6-tile.npk",
+      "routeros-7.24.7-arm64.npk",
+      "routeros-7.24.7-mipsbe.npk",
+      "wireless-7.24.7-mipsbe.npk",
+      "wifi-qcom-7.24.7-arm.npk",
+      "tr069-client-7.24.7-tile.npk",
     ]) {
       expect(() => assertPackageName(ok), ok).not.toThrow();
     }
     for (const bad of [
-      "routeros-7.24.6-arm64.auto.npk",
-      "wireless-7.24.6-mipsbe.auto.npk",
-      "routeros-mipsbe-7.24.6.npk", // v7 never uses the v6 order
+      "routeros-7.24.7-arm64.auto.npk",
+      "wireless-7.24.7-mipsbe.auto.npk",
+      "routeros-mipsbe-7.24.7.npk", // v7 never uses the v6 order
       "routeros-6.49.23-mipsbe.npk",
       "routeros-8.1-arm.npk",
-      "system-7.24.6-arm.npk",
+      "system-7.24.7-arm.npk",
       "wireless-6.49.23-mipsbe.npk",
     ]) {
       expect(() => assertPackageName(bad), bad).toThrow(/Refusing/);
@@ -454,8 +451,8 @@ describe("RouterOS 7", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "npk-"));
     for (const n of [
       "routeros-mipsbe-6.49.23.npk",
-      "routeros-7.24.6-arm64.npk",
-      "wireless-7.24.6-arm64.npk",
+      "routeros-7.24.7-arm64.npk",
+      "wireless-7.24.7-arm64.npk",
       "gps-6.49.23-arm.npk",
     ]) {
       writeFileSync(path.join(dir, n), n);
@@ -463,25 +460,25 @@ describe("RouterOS 7", () => {
     const loaded = await loadPackages(dir);
     const by = (n: string) => loaded.find((p) => p.name === n);
     expect(by("routeros-mipsbe-6.49.23.npk")).toMatchObject({ arch: "mipsbe", version: "6.49.23" });
-    expect(by("routeros-7.24.6-arm64.npk")).toMatchObject({ arch: "arm64", version: "7.24.6" });
-    expect(by("routeros-7.24.6-arm64.npk")?.extra).toBeUndefined();
-    expect(by("wireless-7.24.6-arm64.npk")).toMatchObject({ extra: "wireless", arch: "arm64" });
+    expect(by("routeros-7.24.7-arm64.npk")).toMatchObject({ arch: "arm64", version: "7.24.7" });
+    expect(by("routeros-7.24.7-arm64.npk")?.extra).toBeUndefined();
+    expect(by("wireless-7.24.7-arm64.npk")).toMatchObject({ extra: "wireless", arch: "arm64" });
     expect(by("gps-6.49.23-arm.npk")).toMatchObject({ extra: "gps", version: "6.49.23" });
   });
 
-  it("blocks v7 devices without --target-v7", () => {
+  it("stages v7 devices to the policy's v7 target", () => {
     const result = checkDevice(planned, omniV7(), v7Packages, checkOptions);
-    expect(result.ok).toBe(false);
+    expect(result.ok).toBe(true);
     expect(result.skip).toBe(false);
-    expect(result.problems[0]).toMatch(/--target-v7/);
+    expect(result.package?.version).toBe("7.24.7");
   });
 
   it("stages routeros and wireless together on a v7 OmniTik", () => {
     const result = checkV7();
     expect(result.ok).toBe(true);
-    expect(result.package?.name).toBe("routeros-7.24.6-mipsbe.npk");
-    expect(result.extras.map((p) => p.name)).toEqual(["wireless-7.24.6-mipsbe.npk"]);
-    expect(result.notes).toContain("7.20.4 (stable) → 7.24.6");
+    expect(result.package?.name).toBe("routeros-7.24.7-mipsbe.npk");
+    expect(result.extras.map((p) => p.name)).toEqual(["wireless-7.24.7-mipsbe.npk"]);
+    expect(result.notes).toContain("7.20.4 (stable) → 7.24.7");
   });
 
   it("never stages v7 without its radio packages, even with --allow-extra-packages", () => {
@@ -499,11 +496,11 @@ describe("RouterOS 7", () => {
     expect(checkV7({ version: "7.23rc3 (testing)" }).ok).toBe(true);
     const beta = checkV7({ version: "7.26beta5" });
     expect(beta.ok).toBe(false);
-    expect(beta.problems[0]).toMatch(/isn't below 7.24.6/);
+    expect(beta.problems[0]).toMatch(/isn't below .*7\.24\.7/);
   });
 
   it("leaves fixed v7 devices alone", () => {
-    expect(checkV7({ version: "7.24.6 (long-term)" }).skip).toBe(true);
+    expect(checkV7({ version: "7.24.7 (long-term)" }).skip).toBe(true);
     expect(checkV7({ version: "7.25.1" }).skip).toBe(true);
   });
 
@@ -537,9 +534,9 @@ describe("devicesFromSurvey", () => {
   it("selects every vulnerable device the survey reached, by NN", () => {
     const all = devicesFromSurvey(inventory, fixed, { nns: [], hosts: [] });
     expect(all.map((d) => [d.nn, d.need])).toEqual([
-      [4, "vulnerable-v7"],
+      [4, "upgrade-v7"],
       [5, "upgrade-v6"],
-      [8, "vulnerable-v7"],
+      [8, "upgrade-v7"],
     ]);
   });
 

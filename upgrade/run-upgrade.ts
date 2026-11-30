@@ -1,7 +1,8 @@
 /**
  * Upgrade runner (see the runbook in upgrade/README.md): reboots
- * staged devices wave by wave, in the plan's order, and stops at the first
- * device that doesn't come back healthy.
+ * staged v6 and v7 devices wave by wave, in the plan's order, and stops at the
+ * first device that doesn't come back healthy. Each device's target comes from
+ * its version and the plan's policy (v6.target or v7.target).
  *
  * Per wave:
  * 1. Preflight, in parallel: the device is who the plan says, still needs the
@@ -111,7 +112,13 @@ import {
   verifyPackages,
 } from "./stage-packages.ts";
 import { type UpgradeSession, openUpgradeSession } from "./upgrade-ssh.ts";
-import { type VersionPolicy, planVersionPolicy, upgradeNeed } from "./versions.ts";
+import {
+  type VersionPolicy,
+  parseRosVersion,
+  planVersionPolicy,
+  upgradeNeed,
+  upgradeTarget,
+} from "./versions.ts";
 import type { PlannedDevice, UpgradePlan } from "./wave-planner.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -358,6 +365,8 @@ export interface DeviceRun {
   nn: number | null;
   identity: string;
   wave: number | null;
+  /** What preflight decided to install on it (the v6 or v7 target for its version). */
+  targetVersion?: string;
   state: DeviceState;
   problems: string[];
   notes: string[];
@@ -377,8 +386,7 @@ export interface DeviceRun {
 
 export interface RunnerOptions {
   reboot: boolean;
-  targetVersion: string;
-  /** Which versions count as fixed: the ones the plan was made with. */
+  /** Which versions count as fixed, and the v6/v7 targets: the ones the plan was made with. */
   versions: VersionPolicy;
   packages: LocalPackage[];
   binaryBackup: boolean;
@@ -745,16 +753,24 @@ export async function preflight(
       run.notes.push(`already on ${snap.version}`);
       return run;
     }
-    if (need !== "upgrade-v6") run.problems.push(`unexpected version ${snap.version} (${need})`);
+    const target = upgradeTarget(snap.version, options.versions);
+    if (!target) {
+      run.problems.push(
+        `unexpected version ${snap.version} (${need}): no newer fixed release to install`,
+      );
+      return run;
+    }
+    run.targetVersion = target;
     // Who to ask if it comes back somewhere else; not worth failing preflight over.
     if (run.dhcp) {
       const seen = await session.run("neighbors", PRINT_TIMEOUT_SEC).catch(() => "");
       run.finders = findersFor(device.via, parseNeighbors(seen), run.address ?? device.host);
     }
 
-    const pkg = mainPackage(options.packages, snap.arch, options.targetVersion);
-    const extraNames = extraPackageNames([...(await enabledPackages(session)).keys()]);
-    const extras = extraPackagesFor(options.packages, snap.arch, options.targetVersion, extraNames);
+    const pkg = mainPackage(options.packages, snap.arch, target);
+    const major = parseRosVersion(snap.version)?.major ?? 6;
+    const extraNames = extraPackageNames([...(await enabledPackages(session)).keys()], major);
+    const extras = extraPackagesFor(options.packages, snap.arch, target, extraNames);
     const wanted = pkg ? [pkg, ...extras] : [];
     const files = await session.listRoot(PRINT_TIMEOUT_SEC);
     for (const file of files) {
@@ -766,8 +782,7 @@ export async function preflight(
         }
       } else run.problems.push(`unexpected package waiting to install: ${file.name}`);
     }
-    if (!pkg)
-      run.problems.push(`no ${options.targetVersion} package for architecture ${snap.arch}`);
+    if (!pkg) run.problems.push(`no ${target} package for architecture ${snap.arch}`);
     for (const p of wanted) {
       if (!files.some((f) => f.name === p.name)) {
         run.problems.push(
@@ -777,7 +792,12 @@ export async function preflight(
     }
     if (extras.length) run.keeps = extras.map((p) => p.extra as string);
     const lost = extraNames.filter((name) => !run.keeps?.includes(name));
-    if (lost.length) run.notes.push(`will lose ${lost.join(", ")} (not staged alongside)`);
+    if (lost.length) {
+      const message = `will lose ${lost.join(", ")} (not staged alongside)`;
+      // On v7 a lost package can be the radio stack: don't reboot into that.
+      if (major >= 7) run.problems.push(message);
+      else run.notes.push(message);
+    }
     if (run.problems.length) return run;
 
     const base = path.join(options.outDir, `${device.nn ?? "x"}-${fileSafe(device.host)}`);
@@ -915,9 +935,15 @@ export async function rebootAndVerify(
   }
   run.backAfterSec = Math.round(elapsed());
   run.after = snap;
-  if (!snap.version.startsWith(options.targetVersion)) {
+  const target = run.targetVersion;
+  if (!target) {
     run.state = "failed";
-    run.problems.push(`came back on ${snap.version}, not ${options.targetVersion}`);
+    run.problems.push("no target version was recorded at preflight");
+    return;
+  }
+  if (!snap.version.startsWith(target)) {
+    run.state = "failed";
+    run.problems.push(`came back on ${snap.version}, not ${target}`);
     return;
   }
 
@@ -984,7 +1010,7 @@ export async function rebootAndVerify(
     try {
       const session = await open();
       try {
-        const lost = lostPackages(run.keeps, await enabledPackages(session), options.targetVersion);
+        const lost = lostPackages(run.keeps, await enabledPackages(session), target);
         warn(run, ...lost);
       } finally {
         session.close();
@@ -1452,7 +1478,6 @@ async function main(): Promise<void> {
   };
   const options: WaveOptions = {
     reboot: args.reboot,
-    targetVersion: versions.v6.target,
     versions,
     packages,
     binaryBackup: args["binary-backup"],
@@ -1477,7 +1502,7 @@ async function main(): Promise<void> {
   const waves = new Set(devices.map((d) => d.wave)).size;
   console.log(`Plan: ${planPath}`);
   console.log(
-    `${mode === "reboot" ? "REBOOTING" : "Dry run"}: ${devices.length} devices in ${waves} waves → ${versions.v6.target}; output ${outDir}`,
+    `${mode === "reboot" ? "REBOOTING" : "Dry run"}: ${devices.length} devices in ${waves} waves → v6 ${versions.v6.target}, v7 ${versions.v7.target}; output ${outDir}`,
   );
 
   // Ctrl-C: let the wave in progress finish (rebooted devices still need checking), start no more.

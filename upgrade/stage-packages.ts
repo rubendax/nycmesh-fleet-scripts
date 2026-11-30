@@ -20,7 +20,8 @@
  *   routeros-binaries/ has the matching <name>-<version>-<arch>.npk (e.g. gps),
  *   it's staged too, so the device keeps the package. Any other extra package
  *   would be left on the old version (and most likely disabled) and blocks the
- *   device, unless --allow-extra-packages;
+ *   device, unless --allow-extra-packages. That exception is v6 only: on v7 an
+ *   extra package can be the radio stack, so a missing one always blocks;
  * - no other .npk waiting in the root directory: it would install on the same
  *   reboot;
  * - room for the package: free-hdd-space, or free memory on devices with a
@@ -76,6 +77,7 @@ import {
   parseRosVersion,
   planVersionPolicy,
   upgradeNeed,
+  upgradeTarget,
   versionsFile,
 } from "./versions.ts";
 import type { PlannedDevice, UpgradePlan } from "./wave-planner.ts";
@@ -201,11 +203,7 @@ export interface DeviceFacts {
 }
 
 export interface CheckOptions {
-  /** RouterOS 6 target (6.49.23). */
-  targetVersion: string;
-  /** RouterOS 7 target (e.g. 7.24.6); without it, v7 devices are blocked. */
-  targetV7?: string;
-  /** Which versions count as fixed (from the plan, or versions.json with --from-survey). */
+  /** Fixed versions and the v6/v7 targets (from the plan, or versions.json with --from-survey). */
   versions: VersionPolicy;
   spaceMargin: number;
   /** Free RAM to keep after the upload on RAM-disk devices (bytes). */
@@ -255,25 +253,16 @@ export function checkDevice(
   }
 
   const need = upgradeNeed(facts.version, options.versions);
-  let target: string;
-  if (need === "upgrade-v6") target = options.targetVersion;
-  else if (need === "vulnerable-v7") {
-    if (!options.targetV7) {
-      problems.push(`RouterOS ${facts.version}: v7 devices are only staged with --target-v7`);
-      return result;
-    }
-    target = options.targetV7;
-    // RouterOS only installs a newer package on reboot; an older one needs a downgrade by hand.
-    const current = parseRosVersion(facts.version) as RosVersion;
-    if (compareVersions(current, parseRosVersion(target) as RosVersion) >= 0) {
-      problems.push(
-        `on ${facts.version}, which isn't below ${target}: staging it wouldn't upgrade anything (upgrade by hand)`,
-      );
-      return result;
-    }
-  } else {
+  const target = upgradeTarget(facts.version, options.versions);
+  if (need !== "upgrade-v6" && need !== "upgrade-v7") {
     result.skip = true;
     notes.push(`now on ${facts.version || "an unknown version"} (${need}); nothing to do`);
+    return result;
+  }
+  if (!target) {
+    problems.push(
+      `on ${facts.version}, which isn't below the v7 target ${options.versions.v7.target}: no newer fixed release to install`,
+    );
     return result;
   }
   const major = (parseRosVersion(facts.version) as RosVersion).major;
@@ -339,10 +328,6 @@ export function checkDevice(
   notes.push(`${facts.version} → ${target}`);
   result.ok = problems.length === 0;
   return result;
-}
-
-function compareVersions(a: RosVersion, b: RosVersion): number {
-  return a.major - b.major || a.minor - b.minor || a.patch - b.patch;
 }
 
 const mib = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
@@ -449,14 +434,16 @@ export async function stageDevice(
     });
 
     if (options.mode === "unstage") {
-      const pkg = mainPackage(packages, facts.arch, options.targetVersion);
+      const target = upgradeTarget(facts.version, options.versions);
+      const pkg = target ? mainPackage(packages, facts.arch, target) : undefined;
       const toDelete: string[] = [];
       for (const f of facts.rootFiles) {
         if (f.isDirectory || !f.name.toLowerCase().endsWith(".npk")) continue;
         // Ours: any of our local packages by exact name (routeros-* and gps-… alike).
         if (packages.some((p) => p.name === f.name)) toDelete.push(f.name);
-        // Only older v6 main packages (routeros-<arch>-6.x.npk), as before v7 staging existed.
-        else if (options.removeStale && parseMainPackageName(f.name)?.version.startsWith("6.")) {
+        // Older main packages, v6 and v7 naming alike (routeros-mipsbe-6.49.19.npk,
+        // routeros-7.20-arm.npk). Separate packages are left for a person.
+        else if (options.removeStale && parseMainPackageName(f.name)) {
           toDelete.push(f.name);
         } else result.notes.push(`left alone: ${f.name}`);
       }
@@ -594,7 +581,7 @@ export function devicesFromSurvey(
   return inventory
     .filter((d) => d.ok)
     .map((d) => ({ d, need: upgradeNeed(d.rosVersion, versions) }))
-    .filter(({ need }) => need === "upgrade-v6" || need === "vulnerable-v7")
+    .filter(({ need }) => need === "upgrade-v6" || need === "upgrade-v7")
     .filter(({ d }) => has(selection.nns, d.nn as number) && has(selection.hosts, d.host))
     .map(
       ({ d, need }): PlannedDevice => ({
@@ -651,15 +638,13 @@ Mode (default --check):
   --unstage            delete our package (that exact file name) from the devices
 
 Options:
-  --target-v7 VERSION      stage this RouterOS 7 version on vulnerable v7 devices (e.g. 7.24.6). Every
-                           enabled v7 package (wireless, wifi-qcom…) needs its .npk in --packages-dir
   --stop-on-error          stop after the first device that errors (connection or upload); devices a
                            check blocks are left untouched and don't stop the run
   --plan FILE              upgrade plan JSON (required with --upload); its fixed versions are the
                            ones it was planned with. Other modes default to the newest under data
                            (with a warning if it's over 7 days old)
-  --versions FILE          with --from-survey: fixed versions and v6 target (default FLEET_UPGRADE_VERSIONS,
-                           else versions.json next to this script)
+  --versions FILE          with --from-survey: fixed versions and v6/v7 targets (default
+                           FLEET_UPGRADE_VERSIONS, else versions.json next to this script)
   --packages-dir DIR       default routeros-binaries/ next to this script
   --workers N              devices at a time (default 4; each upload is ~12 MB over the mesh)
   --readback / --no-readback  SHA-256 read-back of uploaded files (default: on for --upload).
@@ -667,10 +652,10 @@ Options:
   --space-margin-kib N     free space to leave on top of the package (default 512)
   --ram-headroom-mib N     free RAM to keep after the upload where the root is a RAM disk (default 32,
                            the threshold of the fleet's low-memory.reboot script)
-  --remove-stale           with --unstage: also delete older routeros-<arch>-<version>.npk uploads
-  --allow-extra-packages   upload even if enabled extra packages (e.g. tr069-client) would be left behind;
-                           ones with a matching <name>-<version>-<arch>.npk in --packages-dir are
-                           staged alongside instead (gps)
+  --remove-stale           with --unstage: also delete older main routeros-*.npk uploads (v6 and v7)
+  --allow-extra-packages   v6 only: upload even if enabled extra packages (e.g. tr069-client) would be
+                           left behind; ones with a matching <name>-<version>-<arch>.npk in --packages-dir
+                           are staged alongside instead (gps). On v7 a missing radio package always blocks
   --upload-timeout N       seconds per upload or read-back (default 300); slower ones are skipped and
                            their partial upload removed
   --output-dir DIR         default data/staging-<stamp>-<mode>
@@ -688,7 +673,6 @@ async function main(): Promise<void> {
       "from-survey": { type: "string" },
       versions: { type: "string" },
       "all-vulnerable": { type: "boolean", default: false },
-      "target-v7": { type: "string" },
       "stop-on-error": { type: "boolean", default: false },
       check: { type: "boolean", default: false },
       upload: { type: "boolean", default: false },
@@ -751,7 +735,6 @@ async function main(): Promise<void> {
   const surveyDir = args["from-survey"];
   let planPath: string;
   let devices: PlannedDevice[];
-  let target: string;
   let versions: VersionPolicy;
   if (surveyDir) {
     if (args.plan || selection.phases.length || selection.nights.length || selection.waves.length) {
@@ -764,7 +747,6 @@ async function main(): Promise<void> {
     planPath = loaded.file;
     const inventory = loaded.devices;
     versions = loadVersionPolicy(versionsFile(args.versions));
-    target = versions.v6.target;
     devices = devicesFromSurvey(inventory, versions, selection);
   } else {
     if (args["all-vulnerable"]) throw new Error("--all-vulnerable only goes with --from-survey");
@@ -782,25 +764,15 @@ async function main(): Promise<void> {
     const plan = JSON.parse(readFileSync(planPath, "utf8")) as UpgradePlan;
     devices = selectDevices(plan, selection);
     versions = planVersionPolicy(plan.options, planPath);
-    target = versions.v6.target;
   }
   if (surveyDir) {
     warnIfStale("the survey", planPath, "re-run pnpm survey:fleet");
   } else {
     warnIfStale("the plan", planPath, "re-run pnpm plan:fleet-upgrade");
   }
-  const missing = packages.filter((p) => !p.extra && p.version === target).length === 0;
-  if (missing) throw new Error(`No ${target} packages in ${packagesDir}`);
-  const targetV7 = args["target-v7"];
-  if (targetV7 !== undefined) {
-    const parsed = parseRosVersion(targetV7);
-    if (!parsed || parsed.major !== 7 || upgradeNeed(targetV7, versions) !== "fixed") {
-      throw new Error(`--target-v7 ${targetV7} isn't a fixed RouterOS 7 release`);
-    }
-    if (!packages.some((p) => !p.extra && p.version === targetV7)) {
-      throw new Error(`No ${targetV7} packages in ${packagesDir}`);
-    }
-  }
+  // A missing target package for a particular architecture is reported per
+  // device by checkDevice(), so a v6-only round doesn't need v7 packages and
+  // vice versa.
 
   try {
     process.loadEnvFile(".env");
@@ -814,8 +786,6 @@ async function main(): Promise<void> {
 
   const options: RunOptions = {
     mode,
-    targetVersion: target,
-    ...(targetV7 ? { targetV7 } : {}),
     versions,
     spaceMargin: Number.parseInt(args["space-margin-kib"], 10) * 1024,
     ramHeadroom: Number.parseFloat(args["ram-headroom-mib"]) * 1024 * 1024,
@@ -840,7 +810,7 @@ async function main(): Promise<void> {
   console.log(
     `Mode: ${mode}; ${devices.length} devices; ${workers} at a time${stopOnError ? "; stopping at the first error" : ""}; output ${outDir}`,
   );
-  console.log(`Targets: v6 → ${target}; v7 → ${targetV7 ?? "not staged (no --target-v7)"}`);
+  console.log(`Targets: v6 → ${versions.v6.target}; v7 → ${versions.v7.target}`);
   if (mode === "upload") {
     console.log("Staged packages install on the device's next reboot, whatever causes it.");
   }

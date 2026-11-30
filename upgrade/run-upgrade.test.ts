@@ -308,7 +308,6 @@ function options(overrides: Partial<WaveOptions> = {}): WaveOptions {
   const ports = new Map(fakes.map((f) => [`10.69.0.${/(\d+)/.exec(f.identity)?.[1]}`, f.port]));
   return {
     reboot: true,
-    targetVersion: "6.49.23",
     versions: TEST_VERSIONS,
     packages: [pkg],
     binaryBackup: false,
@@ -342,6 +341,39 @@ describe("runWaves", () => {
     expect(a.fake.reboots).toBe(0);
     expect(a.fake.commands).not.toContain(UPGRADE_COMMANDS.backup);
     expect(readFileSync(path.join(opts.outDir, "2-10.69.0.2.rsc"), "utf8")).toMatch(/fake export/);
+  });
+
+  it("upgrades a RouterOS 7 device to the v7 target", async () => {
+    const main: LocalPackage = {
+      name: "routeros-7.24.7-mipsbe.npk",
+      arch: "mipsbe",
+      version: "7.24.7",
+      path: "",
+      size: PACKAGE_SIZE,
+      sha256: "",
+    };
+    const wireless: LocalPackage = {
+      name: "wireless-7.24.7-mipsbe.npk",
+      arch: "mipsbe",
+      version: "7.24.7",
+      path: "",
+      size: PACKAGE_SIZE,
+      sha256: "",
+      extra: "wireless",
+    };
+    const v7 = await device(7, 1, (f) => {
+      f.version = "7.24.2 (stable)";
+      f.packages = " 0   name=routeros version=7.24.2\n 1   name=wireless version=7.24.2\n";
+      f.files.clear();
+      f.files.set(`/${main.name}`, Buffer.alloc(PACKAGE_SIZE));
+      f.files.set(`/${wireless.name}`, Buffer.alloc(PACKAGE_SIZE));
+    });
+    const result = await runWaves([v7.planned], login, options({ packages: [main, wireless] }));
+    expect(result.stopReason).toBe("");
+    expect(result.devices[0]).toMatchObject({ state: "upgraded", targetVersion: "7.24.7" });
+    expect(v7.fake.version).toBe("7.24.7 (stable)");
+    expect(v7.fake.packages).toMatch(/name=wireless version=7\.24\.7/);
+    expect(v7.fake.files.size).toBe(0);
   });
 
   it("reboots wave by wave and checks each device", async () => {

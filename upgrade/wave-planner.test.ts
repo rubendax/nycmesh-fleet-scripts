@@ -114,15 +114,15 @@ describe("versions", () => {
     expect(need("6.49.21 (long-term)")).toBe("upgrade-v6");
     expect(need("6.49.22 (long-term)")).toBe("upgrade-v6");
     expect(need("6.49.23 (stable)")).toBe("fixed");
-    expect(need("7.24.2 (stable)")).toBe("vulnerable-v7");
+    expect(need("7.24.2 (stable)")).toBe("upgrade-v7");
     expect(need("7.24.3 (stable)")).toBe("fixed");
-    expect(need("7.23.5 (long-term)")).toBe("vulnerable-v7");
-    expect(need("7.23.6 (long-term)")).toBe("vulnerable-v7");
-    expect(need("7.23.7 (long-term)")).toBe("vulnerable-v7");
+    expect(need("7.23.5 (long-term)")).toBe("upgrade-v7");
+    expect(need("7.23.6 (long-term)")).toBe("upgrade-v7");
+    expect(need("7.23.7 (long-term)")).toBe("upgrade-v7");
     expect(need("7.23.8 (long-term)")).toBe("fixed");
-    expect(need("7.22.1 (stable)")).toBe("vulnerable-v7");
+    expect(need("7.22.1 (stable)")).toBe("upgrade-v7");
     expect(need("7.25")).toBe("fixed");
-    expect(need("7.23rc3 (testing)")).toBe("vulnerable-v7");
+    expect(need("7.23rc3 (testing)")).toBe("upgrade-v7");
     expect(need("")).toBe("unknown");
   });
 });
@@ -131,10 +131,8 @@ describe("planUpgrade", () => {
   it("sorts devices into phases", () => {
     const { devices: out, counts } = plan();
     expect(find(out, "10.69.0.4").phase).toBe("skip");
-    expect(find(out, "10.69.0.8")).toMatchObject({
-      phase: "manual",
-      reason: expect.stringMatching(/v7/),
-    });
+    // v7 devices are upgraded like v6 now: this one has a newer target (7.24.7).
+    expect(find(out, "10.69.0.8")).toMatchObject({ phase: "automatic", need: "upgrade-v7" });
     expect(find(out, "10.69.0.9")).toMatchObject({
       phase: "manual",
       reason: expect.stringMatching(/timeout/),
@@ -145,7 +143,7 @@ describe("planUpgrade", () => {
       outageNns: [2, 3, 4],
       outageInstalls: 6,
     });
-    expect(counts).toEqual({ canary: 0, automatic: 5, attended: 1, manual: 2, skip: 1 });
+    expect(counts).toEqual({ canary: 0, automatic: 6, attended: 1, manual: 1, skip: 1 });
   });
 
   it("models a neighbour's outage as its router's", () => {
@@ -207,6 +205,7 @@ describe("planUpgrade", () => {
     expect(attended.map((d) => d.host)).toEqual([
       "10.69.0.5", // 1 install
       "10.69.0.6", // 1
+      "10.69.0.8", // 1, v7
       "10.70.3.10", // 2, and has to go before 10.69.0.3
       "10.69.0.3", // 2
       "10.69.0.7", // 4
@@ -227,7 +226,7 @@ describe("planUpgrade", () => {
       "10.69.0.5",
       "10.69.0.6",
       "10.69.0.7",
-      "10.69.0.8", // v7, manual: listed, and the hub gets a warning
+      "10.69.0.8", // v7, automatic: listed, and the hub gets a warning
       "10.70.3.10",
     ]);
     expect(plan({ mgmtNns: [99] }).warnings[0]).toMatch(/runner NN 99 /);
@@ -239,8 +238,10 @@ describe("planUpgrade", () => {
       phase: "attended",
       reason: "named attended: hub with backups",
     });
-    // Manual stays manual.
-    expect(find(out, "10.69.0.8").phase).toBe("manual");
+    // v7 is in this round too, so naming it makes it attended.
+    expect(find(out, "10.69.0.8").phase).toBe("attended");
+    // A device the survey couldn't reach stays manual.
+    expect(find(out, "10.69.0.9").phase).toBe("manual");
   });
 
   it("packs waves into nights", () => {
@@ -252,16 +253,18 @@ describe("planUpgrade", () => {
   it("picks leaf canaries automatically, and honours --canary-nn", () => {
     const { devices: out, waves } = plan({ canaries: 1, canaryNns: [8, 7] });
     const canaries = out.filter((d) => d.phase === "canary");
-    // NN 7 is named; the automatic one is the next leaf (NN 5, 1 install).
-    expect(canaries.map((d) => d.host)).toEqual(["10.69.0.5", "10.69.0.7"]);
+    // NNs 7 and 8 are named (both leaves, one of them v7); the automatic
+    // one is the next leaf (NN 5, 1 install).
+    expect(canaries.map((d) => d.host)).toEqual(["10.69.0.5", "10.69.0.7", "10.69.0.8"]);
     expect(find(out, "10.69.0.7").reason).toBe("named canary: --canary-nn");
+    expect(find(out, "10.69.0.8").reason).toBe("named canary: --canary-nn");
     expect(find(out, "10.69.0.5").reason).toBe(
       "auto canary: OmniTIK 5 PoE ac (mipsbe), 1 install at risk",
     );
     expect(waves[0].phase).toBe("canary");
-    // NN 8 (v7, manual) can't be a canary, and says so.
-    expect(plan({ canaries: 0, canaryNns: [8] }).warnings).toEqual([
-      "named canary NN 8: no canary there: 10.69.0.8 is manual (RouterOS v7: upgrade by hand to 7.23.8+ / 7.24.3+ / 7.25+)",
+    // A device the survey couldn't reach can't be a canary, and says so.
+    expect(plan({ canaries: 0, canaryNns: [9] }).warnings).toEqual([
+      "named canary NN 9: no canary there: 10.69.0.9 is manual (not reached by the survey: timeout)",
     ]);
     // Neighbours of a router that's being upgraded aren't leaves.
     expect(find(out, "10.70.3.10").phase).toBe("automatic");
@@ -285,16 +288,29 @@ describe("planUpgrade", () => {
     expect(new Set(canaries.map((d) => d.boardName)).size).toBe(2);
   });
 
+  it("keeps a v7 release newer than the target manual", () => {
+    const result = planUpgrade({
+      devices: [router(2, "7.26beta5")],
+      topology,
+      activeByNn,
+      options: options({ canaries: 0 }),
+    });
+    expect(find(result.devices, "10.69.0.2")).toMatchObject({
+      phase: "manual",
+      reason: expect.stringMatching(/no newer fixed v7 target/),
+    });
+  });
+
   it("warns when an automatic device sits behind a manual one", () => {
     const behindManual = planUpgrade({
-      devices: [router(2, "7.22.1 (stable)"), router(3)],
+      devices: [router(2, "7.26beta5"), router(3)],
       topology,
       activeByNn,
       options: options(),
     });
     expect(behindManual.warnings).toEqual([]);
     const reversed = planUpgrade({
-      devices: [router(2), router(3, "7.22.1 (stable)")],
+      devices: [router(2), router(3, "7.26beta5")],
       topology,
       activeByNn,
       options: options({ attendedAbove: 100 }),

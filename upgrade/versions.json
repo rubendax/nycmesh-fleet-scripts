@@ -6,6 +6,8 @@
     "v6.fixed: lowest fixed v6 version; anything below it is upgraded to v6.target.",
     "v7.fixed: per release line, the lowest fixed version on that line. A line not listed is vulnerable,",
     "  unless it's at or above v7.allFixedFrom (null: only the listed lines are fixed).",
+    "v7.target: what vulnerable v7 devices are upgraded to (we prefer a long-term release). It must be at",
+    "  least the fixed version of every listed line, and newer than the device: RouterOS won't downgrade.",
     "Pre-releases (beta / rc) always count as vulnerable.",
     "When combining advisories, take the highest fixed version per line across all of them."
   ],
@@ -22,6 +24,7 @@
       "7.23": "7.23.8",
       "7.24": "7.24.3"
     },
-    "allFixedFrom": "7.25"
+    "allFixedFrom": "7.25",
+    "target": "7.24.7"
   }
 }

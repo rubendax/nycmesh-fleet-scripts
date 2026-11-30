@@ -31,18 +31,24 @@ the runner warns about it.
 
 ## Versions: edit `versions.json` for a new advisory
 
-Which versions count as fixed, and what v6 devices get, are in [`versions.json`](versions.json). The planner,
-stager, runner, after-upgrade check and `survey/vuln-report.py` all read it (`--versions FILE` or
+Which versions count as fixed, and what v6 and v7 devices get, are in [`versions.json`](versions.json). The
+planner, stager, runner, after-upgrade check and `survey/vuln-report.py` all read it (`--versions FILE` or
 `FLEET_UPGRADE_VERSIONS=FILE` to use another one).
 
 - `v6.fixed`: anything below it is upgraded to `v6.target`.
 - `v7.fixed`: the lowest fixed version on each release line (`"7.23": "7.23.8"`). A line that isn't listed is
   vulnerable, unless it's at or above `v7.allFixedFrom`. Pre-releases always count as vulnerable.
-- With several advisories open, take the highest fixed version per line across all of them.
+- `v7.target`: what vulnerable v7 devices are upgraded to. `7.24.7` is the current long-term release we carry
+  packages for. It must be a fixed v7 release and newer than the device; a vulnerable pre-release newer than
+  the target (e.g. `7.26beta5`) can't be upgraded by these tools, because RouterOS won't install an older
+  package on reboot.
+- With several advisories open, take the highest fixed version per line across all of them. We prefer
+  long-term releases for targets wherever the fixed thresholds allow it.
 - The plan records the versions it was made with (`options.versions` in the plan JSON), and the stager and
   runner use those, so editing `versions.json` mid-round doesn't change a plan already made. Re-plan to pick
   up a change. Plans from before `versions.json` are refused.
-- For a new v6 target, put its `.npk` files (and SHA256SUMS) in `routeros-binaries/`.
+- For a new v6 or v7 target, put its `.npk` files (and SHA256SUMS) in `routeros-binaries/`. On v7 that means
+  the main `routeros-<version>-<arch>.npk` plus every enabled extra package (`wireless`, `wifi-qcom`, …).
 - `upgrade/versions.ts` has the rules and `versions.test.ts` the tests. The tests use a fixed policy
   (`test-versions.ts`), so they don't change when `versions.json` does.
 
@@ -176,8 +182,9 @@ already upgraded are skipped, so it carries on from where it stopped.
 
 - **Inputs:** the survey inventory, the live OSPF LSDB, MeshDB active installs, and UISP, so nodes without a
   router count under their AP's node.
-- **Who needs it:** v6 below `v6.fixed` gets `v6.target` (from `versions.json`). Vulnerable v7 (or a release
-  candidate) goes on the **manual** list. So do devices the survey didn't reach and devices it can't place in OSPF.
+- **Who needs it:** v6 below `v6.fixed` gets `v6.target`; vulnerable v7 (or a pre-release) gets `v7.target`
+  (both from `versions.json`). They go in the same waves. Manual is only for devices the survey didn't reach,
+  devices the planner can't place in OSPF, or a vulnerable v7 newer than `v7.target` (nothing newer to install).
 - **Outage:** the nodes that lose every route to an exit while a device reboots, and the routers the runner
   (`FLEET_MGMT_NN`, or `--mgmt-nn`) can no longer reach. A bridged radio is modelled as the router it was seen from
   going down, which is a safe overestimate.
@@ -194,6 +201,12 @@ already upgraded are skipped, so it carries on from where it stopped.
   someone can drive to.
 - **Named attended** (`planner.json`'s `attended`): those NNs' devices are always attended, one per wave,
   whatever their outage.
+- **Manual is not attended.** A manual device is outside this automated run: the planner can't place it in
+  OSPF, reach it, read its version, or find a fixed v7 release newer than what it runs. Attended devices are
+  still staged and rebooted by the runner; manual ones are not. Upgrade them by hand (or fix and re-survey),
+  then re-plan. When an automatic or attended device sits upstream of a manual one, the plan warns: upgrade
+  the manual device first, or accept that it is stranded behind the upstream one if that reboot doesn't come
+  back.
 
 ## Stager
 
@@ -203,24 +216,26 @@ already upgraded are skipped, so it carries on from where it stopped.
 | Check only (the default; changes nothing) | `pnpm stage:fleet-upgrade --phase canary` |
 | Upload and verify | `pnpm stage:fleet-upgrade --plan "$PLAN" --phase canary --upload` |
 | Remove our package again | `pnpm stage:fleet-upgrade --nn 227 --unstage` |
-| Remove ours and older `routeros-<arch>-<version>.npk` uploads | `pnpm stage:fleet-upgrade --nn 369 --unstage --remove-stale` |
-| Upload to one device with extra packages, letting them go | `pnpm stage:fleet-upgrade --plan "$PLAN" --host 10.69.73.25 --upload --allow-extra-packages` |
+| Remove ours and older main `routeros-*.npk` uploads (v6 and v7) | `pnpm stage:fleet-upgrade --nn 369 --unstage --remove-stale` |
+| Upload to one v6 device with extra packages, letting them go | `pnpm stage:fleet-upgrade --plan "$PLAN" --host 10.69.73.25 --upload --allow-extra-packages` |
 | Stage `gps` on the Cubes that need the upgrade (alongside the main package) | `pnpm stage:fleet-upgrade --plan "$PLAN" --host 10.97.105.249,10.97.105.229,10.97.105.195,10.69.2.45,10.96.250.184 --upload` |
 | All options | `pnpm stage:fleet-upgrade --help` |
 
 - **`--upload` needs `--plan FILE`** (or `--from-survey DIR`, below): it never guesses which plan to upload
   for. The other modes default to the newest plan, and warn if it's over 7 days old.
 - **Packages:** they come from `routeros-binaries/` (`.npk` files are git-ignored). They must match
-  `routeros-binaries/SHA256SUMS`, which was checked against download.mikrotik.com on 2026-11-06.
-  `gps-6.49.23-arm.npk` comes from MikroTik's `all_packages-arm-6.49.23.zip` (downloaded 2026-11-07).
+  `routeros-binaries/SHA256SUMS`. The v6 packages were checked against download.mikrotik.com on 2026-11-06
+  (`gps-6.49.23-arm.npk` from `all_packages-arm-6.49.23.zip`, 2026-11-07); the 7.24.7 v7 main and enabled
+  extra packages were downloaded from `download.mikrotik.com/routeros/7.24.7/` on 2026-11-30.
 - **Checks per device:**
   - the identity matches the plan, and the device still needs the upgrade;
   - there's a package for its architecture;
   - extra packages (ones the combined package doesn't include): if `routeros-binaries/` has the matching
-    `<name>-6.49.23-<arch>.npk`, it's staged alongside so the device keeps the package. That's how the
+    `<name>-<target>-<arch>.npk`, it's staged alongside so the device keeps the package. That's how the
     Cubes keep `gps`: their GPS receivers work. Any other extra package, such as `tr069-client`, would be
     left on the old version and most likely disabled, so it blocks the device unless
-    `--allow-extra-packages`;
+    `--allow-extra-packages`. On v7 that exception does not apply: a missing `wireless`/`wifi-qcom` package
+    would leave the device without its radios, so it always blocks;
   - no other `.npk` is waiting to install;
   - there's enough space: free-hdd-space, or free RAM if the root is a RAM disk (`flash/` exists).
     Most OmniTiks and SXTs have a `flash/` directory, so the package sits in RAM until the reboot.
@@ -235,19 +250,19 @@ already upgraded are skipped, so it carries on from where it stopped.
   RAM-disk devices, the stager only uploads if at least 32 MiB will still be free afterwards
   (`--ram-headroom-mib`). A device that drifts below that by 02:00 upgrades itself in that hour. That's
   accepted, the same as any other unplanned reboot.
-- **`--remove-stale`** (with `--unstage`) also deletes older `routeros-<arch>-<version>.npk` uploads left by
-  earlier manual upgrades. Anything else, such as v7's `routeros-7.20-arm.npk` naming or `wireless-*.npk`, is
-  left for a person to deal with.
+- **`--remove-stale`** (with `--unstage`) also deletes older main `routeros-*.npk` uploads, both naming
+  schemes (`routeros-mipsbe-6.49.19.npk`, `routeros-7.20-arm.npk`), left by earlier manual upgrades.
+  Separate packages such as `wireless-*.npk` are left for a person to deal with.
 
 ### Staging from a survey, RouterOS 7 included
 
 Without a plan, `--from-survey <run dir>` takes every device that survey reached that is still on a
-vulnerable version (`--all-vulnerable`, or narrow with `--nn` / `--host`). v7 devices are staged only
-with `--target-v7` (e.g. 7.24.6). On RouterOS 7, wireless, wifi-qcom and every other enabled package
-is separate from `routeros-7.x-<arch>.npk`. Each one has to be in `routeros-binaries/` at the target
-version, or the device is blocked: `--allow-extra-packages` doesn't apply to v7, because a device left
-without its radio package loses its links. A device on a version at or above the target (e.g. a 7.26
-beta) is blocked too, because RouterOS doesn't install an older package on reboot.
+vulnerable version (`--all-vulnerable`, or narrow with `--nn` / `--host`), v6 and v7 alike. The targets come
+from `versions.json`: v6 devices get `v6.target`, v7 devices get `v7.target`. On RouterOS 7, wireless,
+wifi-qcom and every other enabled package is separate from `routeros-7.x-<arch>.npk`. Each one has to be in
+`routeros-binaries/` at the target version, or the device is blocked: `--allow-extra-packages` doesn't apply
+to v7, because a device left without its radio package loses its links. A device on a version at or above the
+target (e.g. a 7.26 beta) is blocked too, because RouterOS doesn't install an older package on reboot.
 `--stop-on-error` with `--workers 1` goes one device at a time and stops at the first connection or
 upload error. Blocked devices are left untouched and don't stop the run.
 
