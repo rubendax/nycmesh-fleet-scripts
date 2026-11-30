@@ -5,8 +5,7 @@
  * Targets:
  * - every OSPF router in the live LSDB that has a 10.69 management address,
  *   except exits and nodes MeshDB lists as Supernode or POP (with
- *   --include-core, those too; such runs go to core-<stamp>/, so the upgrade
- *   tools, which take the newest <stamp>/ inventory, never plan from them);
+ *   --include-core, those too; such runs go to core-<stamp>/);
  * - MikroTik devices those routers see as IP neighbours (MNDP) on a 10.x
  *   address outside 10.68/10.69, such as bridged 60 GHz and 5 GHz radios.
  *   Neighbours aren't followed any further.
@@ -14,7 +13,11 @@
  * All device access goes through lib/routeros/readonly-ssh.ts, which can only send a fixed
  * list of print/export commands. Devices are de-duplicated by serial number.
  *
- * Output (git-ignored, see lib/data-dir.ts): data/<stamp>/
+ * Output (git-ignored, see lib/data-dir.ts): data/<stamp>/ for a full survey,
+ * data/partial-<stamp>/ with --nn, --max or --no-neighbors, data/core-<stamp>/
+ * with --include-core. The other tools pick the newest full run on their own
+ * (lib/inventory.ts), so a partial or core run never quietly becomes "the
+ * fleet"; pass it with --inventory to use it.
  *   inventory.json   one record per device, errors included
  *   inventory.csv    the same, flattened
  *   summary.md       counts by model, RouterOS version and radio stack
@@ -42,6 +45,7 @@ import { parseArgs } from "node:util";
 
 import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
 import { formatStamp } from "../lib/files.ts";
+import { partialReasons, surveyRunPrefix } from "../lib/inventory.ts";
 import { fetchLiveLsdb } from "../lib/lsdb.ts";
 import { buildTopology } from "../lib/ospf.ts";
 import {
@@ -488,6 +492,8 @@ const HELP = [
   "  --no-neighbors     routers only",
   "  --include-core     also survey exits, Supernodes and POPs (skipped by default);",
   "                     the run goes to core-<stamp>/ so upgrade planning ignores it",
+  "                     (--nn, --max and --no-neighbors runs go to partial-<stamp>/,",
+  "                     which the other tools ignore unless passed with --inventory)",
   `  --out DIR          output root (default ${DEFAULT_OUT})`,
   "  --retry RUN_DIR    finish an earlier run in place: re-survey what failed (or",
   "                     whose export failed) and anything it never reached, with",
@@ -547,7 +553,7 @@ async function main(): Promise<void> {
     : (retryDir ??
       path.join(
         args.out ? path.resolve(args.out) : DEFAULT_OUT,
-        `${options.includeCore ? "core-" : ""}${formatStamp(new Date())}`,
+        `${surveyRunPrefix(options)}${formatStamp(new Date())}`,
       ));
   if (outDir) mkdirSync(outDir, { recursive: true });
   const logFile = outDir ? path.join(outDir, "survey.log") : null;
@@ -556,6 +562,13 @@ async function main(): Promise<void> {
     if (logFile) appendFileSync(logFile, `${new Date().toISOString()} ${line}\n`);
   };
   if (retryDir) log(`\n=== Retry of ${retryDir} with options ${JSON.stringify(options)} ===`);
+  const partial = partialReasons(options);
+  const scopeNote = options.includeCore
+    ? "Core run (--include-core): the other tools won't use it as the fleet inventory."
+    : partial.length > 0
+      ? `Partial run (${partial.join(", ")}): the other tools won't use it as the fleet inventory unless passed with --inventory.`
+      : null;
+  if (scopeNote && outDir) log(scopeNote);
 
   try {
     process.loadEnvFile(".env");
@@ -753,6 +766,7 @@ async function main(): Promise<void> {
   const summary = summarize(unique, notes);
   writeFileSync(path.join(outDir, "summary.md"), summary);
   log(`\n${summary}\nWrote ${outDir}`);
+  if (scopeNote) log(scopeNote);
   const remaining = unique.filter((r) => needsRetry(r, options.exports)).length;
   if (remaining > 0) {
     log(`${remaining} devices failed. Try them again with: pnpm survey:fleet --retry ${outDir}`);

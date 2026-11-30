@@ -10,7 +10,9 @@
   `print`/`export` commands (no passwords: RouterOS 6 exports use `hide-sensitive`).
 - **Output** (in `data/<stamp>/`, git-ignored): `inventory.json` (one record per device, errors included),
   `inventory.csv`, `summary.md`, and `exports/<model>/<nn>-<host>.rsc` unless `--no-exports`.
-  `--include-core` runs go to `core-<stamp>/`, and partial (`--nn`) runs don't count as the newest inventory.
+  `--include-core` runs go to `core-<stamp>/`, and partial runs (`--nn`, `--max`, `--no-neighbors`) to
+  `partial-<stamp>/`. The other tools only pick up the newest full run on their own; pass a partial or core run
+  with `--inventory` to use it.
 
 | What | Command |
 |---|---|

@@ -28,7 +28,8 @@ stager, runner, after-upgrade check and `survey/vuln-report.py` all read it (`--
 | Runner | `pnpm upgrade:fleet` | only with `--reboot`: reboots devices |
 | After-upgrade check | `pnpm check:fleet-upgrade` | no: prints, and a ping from the device |
 
-Every tool writes its results to `data/` (git-ignored, because the files list devices and configs; `FLEET_DATA_DIR` overrides it). Survey runs made with `--include-core` go to `core-<stamp>/`, so the planner never picks them as the newest inventory.
+Every tool writes its results to `data/` (git-ignored, because the files list devices and configs; `FLEET_DATA_DIR` overrides it). Survey runs made with `--include-core` go to `core-<stamp>/`, and partial ones (`--nn`, `--max`, `--no-neighbors`)
+to `partial-<stamp>/`, so the planner never picks them as the newest inventory.
 
 ## Runbook
 

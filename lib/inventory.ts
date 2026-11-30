@@ -36,26 +36,72 @@ export interface Inventory {
   devices: InventoryDevice[];
 }
 
+/** The survey options (its run.json) that decide whether a run covers the whole fleet. */
+export interface SurveyScope {
+  nn?: number[];
+  max?: number | null;
+  noNeighbors?: boolean;
+  includeCore?: boolean;
+}
+
+/**
+ * Why a survey run doesn't cover the whole fleet; empty for a full run.
+ * --exclude-nn doesn't make a run partial: leaving out a few NNs on purpose
+ * is still a fleet survey.
+ */
+export function partialReasons(scope: SurveyScope): string[] {
+  const reasons: string[] = [];
+  if (scope.nn?.length) reasons.push(`--nn ${scope.nn.join(",")}`);
+  if (scope.max) reasons.push(`--max ${scope.max}`);
+  if (scope.noNeighbors) reasons.push("--no-neighbors");
+  return reasons;
+}
+
+/**
+ * The folder prefix for a survey run: "core-" (--include-core), "partial-"
+ * (see partialReasons) or "" for a full fleet survey, the only kind the
+ * other tools pick up on their own.
+ */
+export function surveyRunPrefix(scope: SurveyScope): "" | "core-" | "partial-" {
+  if (scope.includeCore) return "core-";
+  return partialReasons(scope).length > 0 ? "partial-" : "";
+}
+
 /**
  * The newest full survey's inventory.json under root. Only YYYYMMDD-HHMMSS run
- * directories count: core-<stamp> (--include-core) and partial runs don't.
+ * directories count, so core-<stamp> and partial-<stamp> runs never do. A
+ * <stamp> directory whose run.json shows a partial or core run (made before
+ * those got their own prefix) doesn't count either. A run without run.json
+ * can't be told apart and counts.
  */
 export function newestInventoryFile(root: string = FLEET_DATA_DIR): string {
   const dirs = existsSync(root)
     ? readdirSync(root)
         .filter(
           (name) =>
-            /^\d{8}-\d{6}$/.test(name) && existsSync(path.join(root, name, "inventory.json")),
+            /^\d{8}-\d{6}$/.test(name) &&
+            existsSync(path.join(root, name, "inventory.json")) &&
+            surveyRunPrefix(readScope(path.join(root, name))) === "",
         )
         .sort()
     : [];
   const newest = dirs.at(-1);
   if (!newest) {
     throw new Error(
-      `No fleet survey inventory under ${root}; run pnpm survey:fleet or pass --inventory`,
+      `No full fleet survey inventory under ${root} (partial and core runs don't count); run pnpm survey:fleet or pass --inventory`,
     );
   }
   return path.join(root, newest, "inventory.json");
+}
+
+/** A run directory's run.json; {} (counted as full) if it's missing or unreadable. */
+function readScope(runDir: string): SurveyScope {
+  try {
+    const scope = JSON.parse(readFileSync(path.join(runDir, "run.json"), "utf8"));
+    return scope && typeof scope === "object" ? (scope as SurveyScope) : {};
+  } catch {
+    return {};
+  }
 }
 
 /** An inventory.json (default: the newest survey's), or a survey run directory holding one. */
