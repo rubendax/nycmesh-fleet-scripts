@@ -61,6 +61,12 @@ import { type InventoryDevice, loadInventory } from "../lib/inventory.ts";
 import { onCtrlC } from "../lib/routeros/cli.ts";
 import { parseKeyValuePrint, parseSize, parseTerse } from "../lib/routeros/parse.ts";
 import type { SshLogin } from "../lib/routeros/readonly-ssh.ts";
+import {
+  type UpdateState,
+  parseUpdateState,
+  pendingUpdateNote,
+  updateStateProblem,
+} from "./pending-update.ts";
 import { type Selection, newestPlan, selectDevices } from "./plan.ts";
 import {
   type RemoteFile,
@@ -200,6 +206,8 @@ export interface DeviceFacts {
   /** Enabled packages, by name. */
   packages: string[];
   rootFiles: RemoteFile[];
+  /** RouterOS's own updater: a downloaded release would install on the next reboot too. */
+  update: UpdateState;
 }
 
 export interface CheckOptions {
@@ -216,6 +224,8 @@ export interface CheckResult {
   ok: boolean;
   /** Nothing to do: the device no longer needs the upgrade. */
   skip: boolean;
+  /** RouterOS's own updater has a release waiting for the reboot: leave the device alone. */
+  updatePending: boolean;
   /** Everything we'd stage is already there at the right size. */
   alreadyStaged: boolean;
   package: LocalPackage | null;
@@ -239,6 +249,7 @@ export function checkDevice(
   const result: CheckResult = {
     ok: false,
     skip: false,
+    updatePending: false,
     alreadyStaged: false,
     package: null,
     extras: [],
@@ -265,6 +276,16 @@ export function checkDevice(
     );
     return result;
   }
+  // Not in the root listing, but installs on the next reboot all the same, and can't be
+  // taken back (NN4462, Dec 2026): skip the device rather than block on it.
+  const pendingNote = pendingUpdateNote(facts.update);
+  if (pendingNote) {
+    result.updatePending = true;
+    notes.push(pendingNote);
+    return result;
+  }
+  const updateProblem = updateStateProblem(facts.update);
+  if (updateProblem) problems.push(updateProblem);
   const major = (parseRosVersion(facts.version) as RosVersion).major;
 
   const pkg = mainPackage(packages, facts.arch, target);
@@ -343,6 +364,7 @@ export type Outcome =
   | "unstaged"
   | "nothing-to-unstage"
   | "skip" // no longer needs the upgrade
+  | "update-pending" // RouterOS's own updater has a release downloaded: left alone, not a failure
   | "blocked" // a check failed
   | "error"; // couldn't connect, or something failed mid-way
 
@@ -399,6 +421,7 @@ async function readFacts(session: StagingSession): Promise<DeviceFacts> {
     freeMemory: parseSize(resource["free-memory"]),
     packages,
     rootFiles: await session.listRoot(SFTP_TIMEOUT_SEC),
+    update: parseUpdateState(await session.run("updateStatus", PRINT_TIMEOUT_SEC)),
   };
 }
 
@@ -473,6 +496,10 @@ export async function stageDevice(
     if (check.extras.length) result.extras = check.extras.map((p) => p.name);
     if (check.skip) {
       result.outcome = "skip";
+      return result;
+    }
+    if (check.updatePending) {
+      result.outcome = "update-pending";
       return result;
     }
     if (!check.ok || !check.package) {

@@ -100,6 +100,7 @@ import {
   parseUptime,
 } from "../lib/routeros/parse.ts";
 import type { SshLogin } from "../lib/routeros/readonly-ssh.ts";
+import { parseUpdateState, pendingUpdateNote, updateStateProblem } from "./pending-update.ts";
 import { type Selection, newestPlan, selectDevices } from "./plan.ts";
 import { checkRunnerLocation } from "./planner-config.ts";
 import {
@@ -340,6 +341,11 @@ export type DeviceState =
   | "not-rebooted"
   /** A person answered "skip" at the prompt: still on its old version; the next run asks again. */
   | "skipped"
+  /**
+   * RouterOS's own updater has a release downloaded, which installs on the next
+   * reboot and can't be unstaged: left alone, not rebooted. Not a failure.
+   */
+  | "update-pending"
   | "failed";
 
 export interface DeviceRun {
@@ -761,6 +767,17 @@ export async function preflight(
       return run;
     }
     run.targetVersion = target;
+    // RouterOS's own updater: its downloads aren't in the file listing, but install on the next
+    // reboot and can't be taken back (NN4462, Dec 2026). Leave the device alone; not a failure.
+    const update = parseUpdateState(await session.run("updateStatus", PRINT_TIMEOUT_SEC));
+    const pendingNote = pendingUpdateNote(update);
+    if (pendingNote) {
+      run.state = "update-pending";
+      run.notes.push(pendingNote);
+      return run;
+    }
+    const updateProblem = updateStateProblem(update);
+    if (updateProblem) run.problems.push(updateProblem);
     // Who to ask if it comes back somewhere else; not worth failing preflight over.
     if (run.dhcp) {
       const seen = await session.run("neighbors", PRINT_TIMEOUT_SEC).catch(() => "");
@@ -1079,7 +1096,7 @@ export async function runWaves(
   const events = path.join(options.outDir, "events.jsonl");
   const record = (run: DeviceRun) => appendFileSync(events, `${JSON.stringify(run)}\n`);
   const all: DeviceRun[] = [];
-  /** Hosts a person skipped at the prompt in this run. */
+  /** Hosts skipped in this run: at the prompt, or left alone with an update pending. */
   const skipped = new Set<string>();
   const waves = [...new Set(devices.map((d) => d.wave as number))].sort((a, b) => a - b);
 
@@ -1137,6 +1154,8 @@ export async function runWaves(
         `  ${run.state.padEnd(17)} NN ${String(run.nn).padEnd(5)} ${run.host.padEnd(15)} ${run.identity}${run.address ? ` (now at ${run.address})` : ""}${run.problems.length ? ` — ${run.problems.join("; ")}` : ""}${run.keeps?.length ? ` (keeps ${run.keeps.join(", ")})` : ""}${run.notes.length ? ` — ${run.notes.join("; ")}` : ""}`,
       );
     }
+    // Not rebooted this run: anything planned to go after them gets the same warning as a skip.
+    for (const run of runs) if (run.state === "update-pending") skipped.add(run.host);
     const failedPreflight = runs.filter((r) => r.state === "preflight-failed").length;
     const ready = runs.filter((r) => r.state === "ready");
     if (failedPreflight > Math.max(options.maxPreflightFailed * members.length, 0)) {
@@ -1539,6 +1558,12 @@ async function main(): Promise<void> {
   if (skippedHere.length) {
     console.log(
       `\nSkipped at the prompt (still on their old version; the next run asks again): ${skippedHere.map((d) => `NN ${d.nn} ${d.host}`).join(", ")}`,
+    );
+  }
+  const pendingHere = result.devices.filter((d) => d.state === "update-pending");
+  if (pendingHere.length) {
+    console.log(
+      `\nLeft alone, RouterOS's own updater has a release downloaded (it installs on their next reboot): ${pendingHere.map((d) => `NN ${d.nn} ${d.host}`).join(", ")}`,
     );
   }
   const warned = result.devices.filter((d) => d.warnings?.length);

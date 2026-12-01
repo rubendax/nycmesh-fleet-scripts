@@ -51,6 +51,7 @@ const facts = (overrides: Partial<DeviceFacts> = {}): DeviceFacts => ({
   freeMemory: 90 * MiB,
   packages: ["routeros-mipsbe", "system", "wireless", "dhcp", "routing", "security"],
   rootFiles: [{ name: "skins", size: 0, isDirectory: true }],
+  update: { kind: "clear" },
   ...overrides,
 });
 const planned = { identity: "nycmesh-227-omni", host: "10.69.2.27" };
@@ -191,6 +192,21 @@ describe("checkDevice", () => {
     expect(check({ rootFiles }).problems[0]).toMatch(/another package/);
   });
 
+  it("skips, without blocking, when RouterOS's own updater has a release downloaded (NN4462)", () => {
+    const pending = check({
+      update: {
+        kind: "pending",
+        latest: "7.25.1",
+        status: "Downloaded, please reboot router to upgrade it",
+      },
+    });
+    expect(pending).toMatchObject({ ok: false, updatePending: true, problems: [], toUpload: [] });
+    expect(pending.notes[0]).toMatch(/7\.25\.1 downloaded .*left alone/);
+    const unknown = check({ update: { kind: "unknown", output: "bad command name" } });
+    expect(unknown.updatePending).toBe(false);
+    expect(unknown.problems[0]).toMatch(/couldn't read \/system package update/);
+  });
+
   it("recognises our package, whole or partial", () => {
     const whole = [{ name: "routeros-mipsbe-6.49.23.npk", size: 12 * MiB, isDirectory: false }];
     expect(check({ rootFiles: whole, freeHdd: 0 })).toMatchObject({
@@ -313,6 +329,19 @@ describe("stageDevice against a fake RouterOS", () => {
     fake.files.delete("/wireless-7.20-arm.npk");
   });
 
+  it("doesn't upload to a device whose own updater has a release downloaded", async () => {
+    fake.updateStatus = [
+      "latest-version: 6.49.24",
+      "status: Downloaded, please reboot router to upgrade it",
+    ];
+    const before = fake.sftpOps.length;
+    const result = await run("upload");
+    fake.updateStatus = [];
+    expect(result.outcome).toBe("update-pending");
+    expect(result.problems).toEqual([]);
+    expect(fake.sftpOps.slice(before).filter((op) => /^open .* w$/.test(op))).toEqual([]);
+  });
+
   it("cleans up after an upload that fails part-way", async () => {
     fake.breakUploadAfter = 100_000;
     const result = await run("upload");
@@ -323,9 +352,14 @@ describe("stageDevice against a fake RouterOS", () => {
     expect(fake.files.has(name)).toBe(false);
   });
 
-  it("only ever sends the three print commands", () => {
+  it("only ever sends the four print commands", () => {
     expect(new Set(fake.commands)).toEqual(
-      new Set(["/system identity print", "/system resource print", "/system package print terse"]),
+      new Set([
+        "/system identity print",
+        "/system resource print",
+        "/system package print terse",
+        "/system package update print",
+      ]),
     );
   });
 });

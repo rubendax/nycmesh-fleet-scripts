@@ -76,6 +76,11 @@ export class FakeRouterOs {
     // A member's phone on an AP interface: no radio name, not bridging. Never waited for.
     "interface=wlan2 mac-address=60:30:D4:69:E5:12 ap=no wds=no bridge=no uptime=3h",
   ];
+  /**
+   * Extra `/system package update print` lines, e.g. a downloaded release:
+   * ["latest-version: 7.25.1", "status: Downloaded, please reboot router to upgrade it"].
+   */
+  updateStatus: string[] = [];
   /** `/ip neighbor print terse`, as lines without the index. */
   neighbors: string[] = [];
   /** `/ip address print terse`. Default: a static 10.69.0.<nn>/16, like a node router. */
@@ -262,6 +267,13 @@ export class FakeRouterOs {
           "",
         ].join("\n"),
       "/system package print terse": () => this.packages,
+      "/system package update print": () =>
+        [
+          "channel: long-term",
+          `installed-version: ${this.version.split(" ")[0]}`,
+          ...this.updateStatus,
+          "",
+        ].join("\n"),
       "/interface print terse": () => this.interfaces,
       "/routing ospf neighbor print terse": () => (this.settled() ? this.ospfNeighbors : ""),
       "/interface wireless registration-table print stats terse": () =>

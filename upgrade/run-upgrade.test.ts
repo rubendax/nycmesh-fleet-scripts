@@ -491,6 +491,41 @@ describe("runWaves", () => {
     expect(unstaged.fake.reboots + extra.fake.reboots + already.fake.reboots).toBe(0);
   });
 
+  it("leaves a device alone whose own updater has a release downloaded, and carries on (NN4462, 2026-12-01)", async () => {
+    const ok = await device(2, 1);
+    const pending = await device(3, 1, (f) => {
+      f.updateStatus = [
+        "latest-version: 6.49.24",
+        "status: Downloaded, please reboot router to upgrade it",
+      ];
+    });
+    const later = await device(4, 2);
+    // Even with no preflight failures allowed: a pending download isn't one.
+    const result = await runWaves(
+      [ok.planned, pending.planned, later.planned],
+      login,
+      options({ maxPreflightFailed: 0 }),
+    );
+    expect(result.stopReason).toBeFalsy();
+    const states = Object.fromEntries(result.devices.map((d) => [d.nn, d.state]));
+    expect(states).toEqual({ 2: "upgraded", 3: "update-pending", 4: "upgraded" });
+    const run = result.devices.find((d) => d.nn === 3);
+    expect(run?.problems).toEqual([]);
+    expect(run?.notes.join()).toMatch(/6\.49\.24 downloaded .*can't be unstaged/);
+    expect(pending.fake.reboots).toBe(0);
+    expect(pending.fake.commands).not.toContain(UPGRADE_COMMANDS.exportV6);
+  });
+
+  it("fails preflight when it can't read the updater's state", async () => {
+    const odd = await device(2, 1, (f) => {
+      f.replies["/system package update print"] = "bad command name update\n";
+    });
+    const result = await runWaves([odd.planned], login, options({ maxPreflightFailed: 1 }));
+    expect(result.devices[0].state).toBe("preflight-failed");
+    expect(result.devices[0].problems.join()).toMatch(/couldn't read \/system package update/);
+    expect(odd.fake.reboots).toBe(0);
+  });
+
   it("stops before preflight when too much of a wave fails", async () => {
     const a = await device(2, 1, (f) => {
       f.files.clear();

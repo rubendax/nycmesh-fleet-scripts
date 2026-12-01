@@ -239,6 +239,11 @@ already upgraded are skipped, so it carries on from where it stopped.
   - no other `.npk` is waiting to install;
   - there's enough space: free-hdd-space, or free RAM if the root is a RAM disk (`flash/` exists).
     Most OmniTiks and SXTs have a `flash/` directory, so the package sits in RAM until the reboot.
+- **RouterOS's own updater** (`/system package update print`): a release it downloaded isn't in the file
+  listing, but installs on the next reboot all the same. NN4462 came back on 7.25.1 instead of the 7.24.7
+  we staged (Dec 2026). Such a download can't be reliably unstaged, so the device is `update-pending`:
+  nothing is uploaded, it isn't counted as blocked, and it installs that release on its next reboot. If
+  the updater's state can't be read at all, the device is blocked.
 - **Upload:** the packages go to the root directory, separate ones (gps) first and the main package last.
   Each one's size is checked, and it's read back for a SHA-256 comparison. If anything fails, everything
   this run uploaded to that device is deleted; files staged before are left.
@@ -299,6 +304,10 @@ For each wave:
    later if it comes back at a different address.
    - A device that fails preflight is left out of the wave.
    - If more than `--max-preflight-failed` (20%) of a wave fails, the run stops.
+   - A device whose own updater (`/system package update`) has a release downloaded is `update-pending`:
+     left alone, not rebooted, and not a failure, so it never stops the run. That download installs on its
+     next reboot and can't be reliably unstaged (NN4462, Dec 2026). The run's summary lists these devices.
+     If the updater's state can't be read, that's a preflight failure.
 2. **Reboot:** every device that passed is rebooted at once. A `[y/N]` prompt is answered.
 3. **Back:** waits for the uptime to restart and the version to read 6.49.23 (`--reboot-timeout`, 900 s).
    A device that can't be reached to send the reboot (3 tries) is `not-rebooted`: still on its old version,

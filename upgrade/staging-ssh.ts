@@ -47,6 +47,8 @@ export const STAGING_COMMANDS = {
   identity: "/system identity print",
   resource: "/system resource print",
   packages: "/system package print terse",
+  /** Whether RouterOS's own updater has a release downloaded (see pending-update.ts). */
+  updateStatus: "/system package update print",
 } as const;
 
 export type StagingCommand = keyof typeof STAGING_COMMANDS;

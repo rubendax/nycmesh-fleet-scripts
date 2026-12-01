@@ -34,6 +34,8 @@ export const UPGRADE_COMMANDS = {
   identity: "/system identity print",
   resource: "/system resource print",
   packages: "/system package print terse",
+  /** Whether RouterOS's own updater has a release downloaded (see pending-update.ts). */
+  updateStatus: "/system package update print",
   interfaces: "/interface print terse",
   ospfNeighbors: "/routing ospf neighbor print terse",
   /** `stats`: plain `print terse` leaves out uptime. Records wrap over several lines. */
