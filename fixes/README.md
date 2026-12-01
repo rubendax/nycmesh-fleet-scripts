@@ -1,50 +1,52 @@
 # Fleet config fixes
 
-Tools that correct one specific config problem across the fleet. They share one pattern, and most of the code
-for it ([`lib/routeros/fix-runner.ts`](../lib/routeros/fix-runner.ts)); [`fix-contract.test.ts`](../fix-contract.test.ts)
-checks that every fix keeps to it:
+Each tool fixes one specific config problem across the fleet.
 
-- **Check by default.** Nothing changes without `--apply`.
-- **Targets from the survey.** Every fix looks at devices in the newest full survey's inventory (`--inventory`
-  for another), narrowed with `--nn` / `--host`; a survey over 7 days old gets a warning. A device is only
-  changed if it answers with the identity the survey saw *and* the SSH host key the survey recorded; one the
-  inventory has no identity for (or a `--host` it doesn't know) is checked but never changed. A device with no recorded host key is `unreachable` (run
-  `pnpm survey:fleet` first); one whose key changed is an `error`, so an `--apply` run stops. See
-  [SSH host keys](../README.md#ssh-host-keys).
-- **No fleet-wide change by accident.** `--apply` needs `--nn` / `--host`, or `--all`, which then asks you to type
-  the number of devices. Without a terminal, `--all --apply` doesn't go ahead.
-- **One fixed command list per tool** in its `*-ssh.ts`, so you can read exactly what it could send. It includes
-  the standard health commands, and an undo (`UNDO`) for every command that changes something.
-- **Verify and undo.** After a change, each tool reads the config back, checks that a fresh SSH login still
-  works, and that the OSPF neighbours and internet (1.1.1.1, else 8.8.8.8) are still there after `--settle`
-  seconds (default 60). If not, or if anything fails part way, it undoes its own change and reports the device
-  as `reverted`; if the undo doesn't take, as `error`.
-- **Stop at the first failure.** With `--apply`, once a device is `reverted` or has an `error`, no more devices
-  are started (the ones in progress finish). Look at it, then run the same command again: devices already
-  fixed are left alone. `--keep-going` carries on past failures instead. Unreachable devices and
-  `needs-a-person` don't stop a run.
-- **Leave the unusual alone.** Configs that aren't the standard shape are reported as `needs-a-person`.
-- **Exit code** (`lib/routeros/cli.ts`): 3 if anything was reverted or errored on a device that answered;
-  unreachable devices and `needs-a-person` are listed but don't fail the run.
-- Results go to `data/<tool>-<stamp>-<check|apply>/` (`results.csv`, `results.json`, exports before and after).
+| Command | What it fixes | Which devices |
+|---|---|---|
+| `pnpm fix:meshaddr-accept` | Adds an input rule accepting `src-address-list=meshaddr` directly above the `drop src-address-list=!meshaddr` rule, so mesh management access survives RouterOS 7 upgrades | Devices not on RouterOS 6 |
+| `pnpm fix:bridge-filters` | Enables the template's bridge isolation rules (`in-bridge=mesh`, `in-bridge=wds`, `in-interface=wlan2`) where they exist but are disabled | Routers, one at a time (change with `--workers`) |
+| `pnpm fix:graphing` | Adds the template's `/tool graphing interface` and `resource` entries where those menus are empty | RouterOS 6 by default (change with `--ros`) |
 
-| Tool | Command | Fixes | Targets |
-|---|---|---|---|
-| [`meshaddr-accept/`](meshaddr-accept/) | `pnpm fix:meshaddr-accept` | Adds an input rule accepting `src-address-list=meshaddr` directly above the `drop src-address-list=!meshaddr` rule, so mesh management access survives RouterOS 7 upgrades | inventory devices that aren't on RouterOS 6 (including ones the survey didn't reach) |
-| [`bridge-filters/`](bridge-filters/) | `pnpm fix:bridge-filters` | Enables the template's bridge isolation rules (`in-bridge=mesh`, `in-bridge=wds`, `in-interface=wlan2`) where they exist but are disabled | inventory routers, one at a time (`--workers` to change) |
-| [`graphing/`](graphing/) | `pnpm fix:graphing` | Adds the templates' `/tool graphing interface add` and `resource add` where the menus are empty | every inventory device; RouterOS 6 only by default (`--ros`) |
+## How to use them
 
-Every tool takes `--help` and the same flags: `--nn`, `--host`, `--all`, `--apply`, `--keep-going`, `--settle`,
-`--workers`, `--inventory`. Start with a check, then `--apply` on one device, before going wider:
+Check first, then apply to one device, then go wider:
 
 ```bash
-pnpm fix:graphing --nn 1001,6248
-pnpm fix:graphing --nn 1001 --apply
-pnpm fix:graphing --all --apply
+pnpm fix:graphing --nn 1001,6248          # check only: changes nothing
+pnpm fix:graphing --nn 1001 --apply       # fix one device
+pnpm fix:graphing --all --apply           # fix all of them (asks you to type the device count)
 ```
+
+All the fixes take the same flags: `--nn`, `--host`, `--all`, `--apply`, `--keep-going`, `--settle`, `--workers`
+and `--inventory`.
+
+## How they stay safe
+
+All the fixes share [`lib/routeros/fix-runner.ts`](../lib/routeros/fix-runner.ts).
+[`fix-contract.test.ts`](../fix-contract.test.ts) checks that each one follows these rules:
+
+- **Check by default.** Nothing changes without `--apply`, and `--apply` needs `--nn`, `--host` or `--all`.
+- **Only known devices.** Targets come from the newest full survey. A device is changed only if it matches the
+  survey's identity **and** its recorded SSH host key.
+- **Verify, or undo.** After a change, the tool reads the config back. It then checks that a fresh SSH login
+  works, and that OSPF neighbours and internet are still up after `--settle` seconds (default 60). If any of
+  that fails, it undoes the change and reports `reverted`. If the undo also fails, it reports `error`.
+- **Stop at the first failure.** After a `reverted` or `error`, no new devices are started (use `--keep-going`
+  to carry on anyway). Fix the problem, then rerun the same command. Devices that are already fixed are
+  skipped.
+- **Leave unusual configs alone.** A config that isn't the standard shape is reported as `needs-a-person`.
+
+Results go to `data/<tool>-<stamp>-<check|apply>/`: `results.csv`, `results.json`, and exports from before and
+after. The exit code is 3 if any device was `reverted` or had an `error`. Unreachable devices and
+`needs-a-person` are listed in the results, but they don't fail the run.
 
 ## Writing a new fix
 
-Copy the shape of an existing one (`graphing/` is the simplest): a `*-ssh.ts` with the fixed command list
-(the health commands from `fix-runner.ts` word for word, and `UNDO`), and a tool that judges the config, then
-hands its change, read-back and undo to `applyAndVerify`. `pnpm test` fails until the new fix has all of that.
+Copy `graphing/`, the simplest fix. You need two files:
+
+- A `*-ssh.ts` with the fixed command list. Include the health commands from `fix-runner.ts` word for word,
+  and an `UNDO` for each change.
+- A tool that judges the config, then passes its change, read-back and undo to `applyAndVerify`.
+
+`pnpm test` fails until the new fix has all of that.

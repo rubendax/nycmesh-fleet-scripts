@@ -1,39 +1,36 @@
 # Fleet survey
+(This may soon be deprecated in favor of reading Oxidized config backups)
 
-`pnpm survey:fleet`: read-only. Builds the inventory the other tools start from.
+`pnpm survey:fleet` is read-only. It builds the inventory that every other tool starts from, and it records
+each device's SSH host key.
 
-- **Which devices:** every OSPF router in the live LSDB with a 10.69 management address, plus the MikroTiks those
-  routers see as IP neighbours (bridged radios). Exits, Supernodes and POPs are skipped unless `--include-core`;
-  `SKIPPED_HOSTS` in [`fleet-survey.ts`](fleet-survey.ts) lists the hosts never contacted on purpose.
-- **SSH host keys:** the first time it reaches a device, it records the device's host key in
-  `data/known-hosts.json`. The other tools refuse to log in to a device whose key the survey hasn't recorded,
-  or whose key changed. If a device was replaced or reset, confirm that, then accept its new key by address
-  with `--accept-new-host-key 10.69.X.Y` (one survey, or a `--retry`). See the
-  [top-level README](../README.md#ssh-host-keys).
-- **What it reads:** identity, resource, routerboard, packages, interfaces, neighbours and `/export`, through
-  [`lib/routeros/readonly-ssh.ts`](../lib/routeros/readonly-ssh.ts), which can only send a fixed list of
-  `print`/`export` commands (no passwords: RouterOS 6 exports use `hide-sensitive`).
-- **Output** (in `data/<stamp>/`, git-ignored): `inventory.json` (one record per device, errors included),
-  `inventory.csv`, `summary.md`, and `exports/<model>/<nn>-<host>.rsc` unless `--no-exports`.
-  `--include-core` runs go to `core-<stamp>/`, and partial runs (`--nn`, `--max`, `--no-neighbors`) to
-  `partial-<stamp>/`. The other tools only pick up the newest full run on their own; pass a partial or core run
-  with `--inventory` to use it.
+```bash
+pnpm survey:fleet --targets-only        # list what it would contact, without connecting
+pnpm survey:fleet                       # everything
+pnpm survey:fleet --nn 227,1932         # a few nodes (a partial run)
+pnpm survey:fleet --retry data/<stamp>  # re-survey what failed in an interrupted run
+```
 
-| What | Command |
-|---|---|
-| List what would be contacted, connect to nothing | `pnpm survey:fleet --targets-only` |
-| A few nodes | `pnpm survey:fleet --nn 227,1932` |
-| Everything | `pnpm survey:fleet` |
-| Finish an interrupted run (re-survey what failed) | `pnpm survey:fleet --retry data/<stamp>` |
-| Accept a device's new host key, after finding out why it changed | `pnpm survey:fleet --nn 227 --accept-new-host-key 10.69.2.27` |
+- **Which devices:** every OSPF router in the live LSDB with a 10.69 address, plus the MikroTiks those routers
+  see as IP neighbours (bridged radios). It skips exits, supernodes and POPs unless you pass `--include-core`.
+  It never contacts the hosts listed in `SKIPPED_HOSTS` in [`fleet-survey.ts`](fleet-survey.ts).
+- **What it reads:** identity, resources, routerboard, packages, interfaces, neighbours and `/export`. It
+  only sends `print` and `export` commands ([`readonly-ssh.ts`](../lib/routeros/readonly-ssh.ts)).
+- **Host keys:** it records them in `data/known-hosts.json`. See
+  [SSH host keys](../README.md#ssh-host-keys) for what to do when a key changes.
+- **Output** in `data/<stamp>/`: `inventory.json`, `inventory.csv`, `summary.md`, and
+  `exports/<model>/<nn>-<host>.rsc` (skip these with `--no-exports`).
+
+Other tools use the **newest full run** automatically. Partial runs (`--nn`, `--max`, `--no-neighbors`) are
+saved to `partial-<stamp>/`, and `--include-core` runs to `core-<stamp>/`. Other tools only use those if you
+pass `--inventory DIR`.
 
 ## Vulnerability report
 
-`pnpm vuln-report data/<stamp> [data/core-<stamp>] [--previous data/<older stamp>]` lists the surveyed devices
-still on a vulnerable RouterOS version, by the same `upgrade/versions.json` the upgrade tools use. Python 3
-standard library only; writes `vulnerable-<stamp>.csv` and `.md` next to the first run.
+```bash
+pnpm vuln-report data/<stamp> [data/core-<stamp>] [--previous data/<older stamp>]
+```
 
-## Later: oxidized
-
-Other tools read the inventory through [`lib/inventory.ts`](../lib/inventory.ts), so a local clone of the
-oxidized backups could become a second source there.
+Lists the surveyed devices that are still on a vulnerable RouterOS version, according to
+`upgrade/versions.json`. It writes `vulnerable-<stamp>.csv` and `.md` next to the first run. `--previous`
+compares against an older survey.
