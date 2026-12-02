@@ -22,7 +22,7 @@ import { warnIfStale } from "../lib/freshness.ts";
 import { parseKeyValuePrint, parsePing, parseTerse, parseUptime } from "../lib/routeros/parse.ts";
 import type { SshLogin } from "../lib/routeros/readonly-ssh.ts";
 import { type CheckSession, openCheckSession } from "./check-ssh.ts";
-import { type Selection, newestPlan, selectDevices } from "./plan.ts";
+import { type Selection, describePlan, resolvePlan, selectDevices } from "./plan.ts";
 import { loadKnownMoves } from "./run-upgrade.ts";
 import { type VersionPolicy, planVersionPolicy, upgradeNeed, upgradeTarget } from "./versions.ts";
 import type { PlannedDevice, UpgradePlan } from "./wave-planner.ts";
@@ -135,7 +135,7 @@ const numbers = (value: string | undefined) =>
     .map((part) => Number.parseInt(part, 10))
     .filter((n) => Number.isFinite(n));
 
-const HELP = `Usage: pnpm check:fleet-upgrade [selection] [--plan FILE] [--workers N]
+const HELP = `Usage: pnpm check:fleet-upgrade [selection] [--plan PLAN] [--workers N]
 
 Checks devices after the upgrade: target version, an active default route, and a ping to 1.1.1.1
 (or 8.8.8.8) from the device itself. Changes nothing.
@@ -177,7 +177,8 @@ async function main(): Promise<void> {
   if (Object.values(selection).every((v) => v.length === 0)) {
     throw new Error("Select devices with --phase, --night, --wave, --nn or --host");
   }
-  const planPath = path.resolve(args.plan ?? newestPlan(DEFAULT_FLEET_DATA));
+  const resolvedPlan = resolvePlan(args.plan, DEFAULT_FLEET_DATA);
+  const planPath = resolvedPlan.path;
   const plan = JSON.parse(readFileSync(planPath, "utf8")) as UpgradePlan;
   warnIfStale("the plan", planPath, "re-run pnpm plan:fleet-upgrade");
   const policy = planVersionPolicy(plan.options, planPath);
@@ -204,7 +205,7 @@ async function main(): Promise<void> {
   if (!username || !password)
     throw new Error("MIKROTIK_SSH_USER and MIKROTIK_SSH_PASSWORD are required");
 
-  console.log(`Plan: ${planPath}`);
+  console.log(describePlan(resolvedPlan));
   console.log(
     `Checking ${devices.length} devices → v6 ${policy.v6.target}, v7 ${policy.v7.target}\n`,
   );

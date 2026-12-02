@@ -67,7 +67,7 @@ import {
   parseUpdateState,
   updateStateProblem,
 } from "./pending-update.ts";
-import { type Selection, newestPlan, selectDevices } from "./plan.ts";
+import { type Selection, describePlan, resolvePlan, selectDevices } from "./plan.ts";
 import {
   type RemoteFile,
   type StagingSession,
@@ -707,9 +707,9 @@ Mode (default --check):
 Options:
   --stop-on-error          stop after the first device that errors (connection or upload); devices a
                            check blocks are left untouched and don't stop the run
-  --plan FILE              upgrade plan JSON (required with --upload); its fixed versions are the
-                           ones it was planned with. Other modes default to the newest under data
-                           (with a warning if it's over 7 days old)
+  --plan PLAN              which upgrade plan: a file, its data/<stamp> folder, or its stamp
+                           (e.g. 20261202-045946). Default: the newest under data (with a warning
+                           if it's over 7 days old). Its fixed versions are the ones it was planned with
   --versions FILE          with --from-survey: fixed versions and v6/v7 targets (default
                            FLEET_UPGRADE_VERSIONS, else versions.json next to this script)
   --packages-dir DIR       default routeros-binaries/ next to this script
@@ -769,11 +769,6 @@ async function main(): Promise<void> {
     throw new Error("--remove-stale only goes with --unstage");
   }
   const mode: Mode = modes[0] ?? "check";
-  if (mode === "upload" && !args.plan && !args["from-survey"]) {
-    throw new Error(
-      "--upload needs --plan FILE (or --from-survey DIR): it never guesses which plan to upload for. Pass the plan you reviewed (or make one with pnpm plan:fleet-upgrade).",
-    );
-  }
 
   const packagesDir = path.resolve(args["packages-dir"]);
   const packages = await loadPackages(packagesDir);
@@ -801,6 +796,7 @@ async function main(): Promise<void> {
   };
   const surveyDir = args["from-survey"];
   let planPath: string;
+  let planLine = "";
   let devices: PlannedDevice[];
   let versions: VersionPolicy;
   if (surveyDir) {
@@ -827,7 +823,9 @@ async function main(): Promise<void> {
         "Select devices with --phase, --night, --wave, --nn or --host (there's no 'everything')",
       );
     }
-    planPath = path.resolve(args.plan ?? newestPlan(DEFAULT_FLEET_DATA));
+    const resolvedPlan = resolvePlan(args.plan, DEFAULT_FLEET_DATA);
+    planLine = describePlan(resolvedPlan);
+    planPath = resolvedPlan.path;
     const plan = JSON.parse(readFileSync(planPath, "utf8")) as UpgradePlan;
     devices = selectDevices(plan, selection);
     versions = planVersionPolicy(plan.options, planPath);
@@ -872,7 +870,7 @@ async function main(): Promise<void> {
   mkdirSync(outDir, { recursive: true });
   const progressPath = path.join(outDir, "results.jsonl");
 
-  console.log(`${surveyDir ? "Survey" : "Plan"}: ${planPath}`);
+  console.log(surveyDir ? `Survey: ${planPath}` : planLine);
   console.log(`Packages: ${packages.map((p) => p.name).join(", ")} (checksums verified)`);
   console.log(
     `Mode: ${mode}; ${devices.length} devices; ${workers} at a time${stopOnError ? "; stopping at the first error" : ""}; output ${outDir}`,

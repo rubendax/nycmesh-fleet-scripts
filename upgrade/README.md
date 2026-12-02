@@ -59,18 +59,25 @@ pnpm plan:fleet-upgrade    # check planner.json first
 ```
 
 Read the plan it prints (`data/<stamp>/upgrade-plan-*.md`). Pay particular attention to the canaries,
-attended waves and warnings. Then set `PLAN` to the plan's path. Every command that changes devices takes
-`--plan "$PLAN"`, so a later re-plan can't change which devices a night touches:
+attended waves and warnings.
+
+Every upgrade command uses the **newest plan** under `data/` unless you pass `--plan`, and prints which plan
+it's using (`(newest)` or `(NOT the newest plan)`). To use an older plan, pass any of:
 
 ```bash
-PLAN="data/<stamp>/upgrade-plan-<stamp>.json"
+--plan 20261202-045946                                   # its stamp (or enough of the start to be unique)
+--plan data/20261202-044810                              # the survey folder it's in
+--plan data/20261202-044810/upgrade-plan-20261202-045946.json
 ```
+
+If you re-plan mid-round, later commands pick up the new plan, which can move devices between phases,
+nights and waves. Read it first, or pass `--plan <old stamp>` to keep going with the plan you reviewed.
 
 ### 1. Stage the package
 
 ```bash
 pnpm stage:fleet-upgrade --phase canary,automatic,attended                          # check only
-pnpm stage:fleet-upgrade --plan "$PLAN" --phase canary,automatic,attended --upload  # upload
+pnpm stage:fleet-upgrade --phase canary,automatic,attended --upload  # upload
 ```
 
 Staging can happen any time before the upgrade. A staged device installs the package on its next reboot.
@@ -85,14 +92,14 @@ pnpm upgrade:fleet --phase canary      # preflight, baselines and config backups
 ### 3. Canary night (03:00–06:00)
 
 ```bash
-pnpm upgrade:fleet --plan "$PLAN" --phase canary --reboot
+pnpm upgrade:fleet --phase canary --reboot
 ```
 
 ### 4. Main nights
 
 ```bash
-pnpm upgrade:fleet --plan "$PLAN" --phase automatic --reboot
-pnpm upgrade:fleet --plan "$PLAN" --phase attended --reboot     # its own night; read "The attended night" first
+pnpm upgrade:fleet --phase automatic --reboot
+pnpm upgrade:fleet --phase attended --reboot     # its own night; read "The attended night" first
 ```
 
 These refuse to run until every canary has an `upgraded` result from a `--reboot` run (the **canary gate**).
@@ -175,10 +182,10 @@ How it plans:
 | What | Command |
 |---|---|
 | Check only (the default) | `pnpm stage:fleet-upgrade --phase canary` |
-| Upload and verify | `pnpm stage:fleet-upgrade --plan "$PLAN" --phase canary --upload` |
+| Upload and verify | `pnpm stage:fleet-upgrade --phase canary --upload` |
 | Remove our package | `pnpm stage:fleet-upgrade --nn 227 --unstage` |
 | Also remove older `routeros-*.npk` uploads | `pnpm stage:fleet-upgrade --nn 369 --unstage --remove-stale` |
-| v6 device with extra packages, letting them go | `pnpm stage:fleet-upgrade --plan "$PLAN" --host 10.69.73.25 --upload --allow-extra-packages` |
+| v6 device with extra packages, letting them go | `pnpm stage:fleet-upgrade --host 10.69.73.25 --upload --allow-extra-packages` |
 | Without a plan: every vulnerable device in a survey | `pnpm stage:fleet-upgrade --from-survey data/<stamp> --all-vulnerable --upload` |
 | Show local package checksums | `pnpm stage:fleet-upgrade --print-checksums` |
 
@@ -229,9 +236,9 @@ version.
 | What | Command |
 |---|---|
 | Dry run | `pnpm upgrade:fleet --phase canary` |
-| Reboot a phase | `pnpm upgrade:fleet --plan "$PLAN" --phase canary --reboot` |
-| Start early and wait for the window (Mac stays awake) | `caffeinate -i pnpm upgrade:fleet --plan "$PLAN" --phase canary --reboot --wait-for-window` |
-| One wave, asking first | `pnpm upgrade:fleet --plan "$PLAN" --wave 12 --reboot --confirm` |
+| Reboot a phase | `pnpm upgrade:fleet --phase canary --reboot` |
+| Start early and wait for the window (Mac stays awake) | `caffeinate -i pnpm upgrade:fleet --phase canary --reboot --wait-for-window` |
+| One wave, asking first | `pnpm upgrade:fleet --wave 12 --reboot --confirm` |
 
 For each wave, the runner:
 

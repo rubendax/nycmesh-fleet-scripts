@@ -101,7 +101,7 @@ import {
 } from "../lib/routeros/parse.ts";
 import type { SshLogin } from "../lib/routeros/readonly-ssh.ts";
 import { judgeUpdate, parseUpdateState, updateStateProblem } from "./pending-update.ts";
-import { type Selection, newestPlan, selectDevices } from "./plan.ts";
+import { type Selection, describePlan, resolvePlan, selectDevices } from "./plan.ts";
 import { checkRunnerLocation } from "./planner-config.ts";
 import {
   type LocalPackage,
@@ -1409,8 +1409,9 @@ Options:
   --wireless-ratio R        share of the stable wireless peers (not WDS) that must return (default 0.8)
   --max-preflight-failed R  stop if more than this share of a wave fails preflight (default 0.2)
   --workers N               devices checked at once (default 16)
-  --plan FILE               upgrade plan JSON (required with --reboot; the dry run defaults to the
-                            newest under data, with a warning if it's over 7 days old)
+  --plan PLAN               which upgrade plan: a file, its data/<stamp> folder, or its stamp
+                            (e.g. 20261202-045946). Default: the newest under data (with a warning
+                            if it's over 7 days old)
   --packages-dir DIR        default routeros-binaries/ next to this script
   --output-dir DIR          default data/upgrade-<stamp>-<dry-run|reboot>`;
 
@@ -1458,11 +1459,6 @@ async function main(): Promise<void> {
   if (Object.values(selection).every((v) => v.length === 0)) {
     throw new Error("Select devices with --phase, --night, --wave, --nn or --host");
   }
-  if (args.reboot && !args.plan) {
-    throw new Error(
-      "--reboot needs --plan FILE: it never guesses which plan to reboot from. Pass the plan you reviewed (or make one with pnpm plan:fleet-upgrade).",
-    );
-  }
 
   const packagesDir = path.resolve(args["packages-dir"]);
   const packages = await loadPackages(packagesDir);
@@ -1470,7 +1466,8 @@ async function main(): Promise<void> {
   if (!existsSync(sumsPath)) throw new Error(`${sumsPath} is missing`);
   verifyPackages(packages, parseChecksums(readFileSync(sumsPath, "utf8")));
 
-  const planPath = path.resolve(args.plan ?? newestPlan(DEFAULT_FLEET_DATA));
+  const resolvedPlan = resolvePlan(args.plan, DEFAULT_FLEET_DATA);
+  const planPath = resolvedPlan.path;
   const plan = JSON.parse(readFileSync(planPath, "utf8")) as UpgradePlan;
   warnIfStale("the plan", planPath, "re-run pnpm plan:fleet-upgrade");
   const versions = planVersionPolicy(plan.options, planPath);
@@ -1490,7 +1487,7 @@ async function main(): Promise<void> {
         [
           `The canary gate is closed: ${gate.problems.length} of ${gate.canaries} canary device(s) aren't recorded healthy.`,
           gateDetail,
-          `Run the canary night first: pnpm upgrade:fleet --plan "${planPath}" --phase canary --reboot`,
+          `Run the canary night first: pnpm upgrade:fleet --plan ${path.basename(planPath)} --phase canary --reboot`,
           "Then check it: pnpm check:fleet-upgrade --phase canary",
           'To reboot anyway, say why: --canary-override "reason"',
         ].join("\n"),
@@ -1561,7 +1558,7 @@ async function main(): Promise<void> {
   inWindow(options.window, new Date()); // validate early
 
   const waves = new Set(devices.map((d) => d.wave)).size;
-  console.log(`Plan: ${planPath}`);
+  console.log(describePlan(resolvedPlan));
   console.log(
     `${mode === "reboot" ? "REBOOTING" : "Dry run"}: ${devices.length} devices in ${waves} waves → v6 ${versions.v6.target}, v7 ${versions.v7.target}; output ${outDir}`,
   );
