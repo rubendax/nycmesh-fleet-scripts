@@ -6,9 +6,11 @@
  *
  * Per wave:
  * 1. Preflight, in parallel: the device is who the plan says, still needs the
- *    upgrade, and has exactly our package staged (right size) and no other,
- *    plus the matching separate packages (e.g. gps) for the extra packages
- *    it has enabled, when the stager staged them.
+ *    upgrade, and RouterOS's own updater has a patched release downloaded
+ *    (pnpm stage:fleet-upgrade --download), with no .npk file waiting next to
+ *    it. Outside the canary phase, that release must be one some device has
+ *    already come back healthy on in an earlier --reboot run (the version
+ *    pin), so a new release from MikroTik goes through the canaries first.
  *    Save its config export locally (and a binary backup with
  *    --binary-backup). Record a baseline: OSPF neighbours in Full, running
  *    (non-dynamic, non-wireless) interfaces, wireless registrations.
@@ -37,9 +39,9 @@
  *    runs, and pnpm check:fleet-upgrade, look for it at the new address.
  *    A device that couldn't be reached to send the reboot isn't a failure:
  *    it's left on its old version and the next run picks it up.
- *    Separate packages that were staged alongside (gps) must come back
- *    enabled on the target version; if not, that's a warning, not a failure:
- *    the device itself is fine, and the package can be put back later.
+ *    Every package enabled before the reboot (wireless, gps, tr069-client…)
+ *    must come back enabled on the new version; a lost package fails the
+ *    device, and so stops the run.
  *    Internet: in preflight, ping 1.1.1.1 (else 8.8.8.8) from the device and,
  *    for a bridged device (a member SXT), from the node's router it serves:
  *    the member's traffic goes through that router. After settling, every
@@ -82,7 +84,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
@@ -100,31 +102,20 @@ import {
   parseUptime,
 } from "../lib/routeros/parse.ts";
 import type { SshLogin } from "../lib/routeros/readonly-ssh.ts";
-import { judgeUpdate, parseUpdateState, updateStateProblem } from "./pending-update.ts";
+import {
+  bareVersion,
+  judgeUpdate,
+  parseUpdateState,
+  updateStateProblem,
+} from "./pending-update.ts";
 import { type Selection, describePlan, resolvePlan, selectDevices } from "./plan.ts";
 import { checkRunnerLocation } from "./planner-config.ts";
-import {
-  type LocalPackage,
-  extraPackageNames,
-  extraPackagesFor,
-  loadPackages,
-  mainPackage,
-  parseChecksums,
-  verifyPackages,
-} from "./stage-packages.ts";
+import { extraPackageNames } from "./stage-packages.ts";
 import { type UpgradeSession, openUpgradeSession } from "./upgrade-ssh.ts";
-import {
-  type VersionPolicy,
-  parseRosVersion,
-  planVersionPolicy,
-  upgradeNeed,
-  upgradeTarget,
-} from "./versions.ts";
+import { type VersionPolicy, parseRosVersion, planVersionPolicy, upgradeNeed } from "./versions.ts";
 import type { PlannedDevice, UpgradePlan } from "./wave-planner.ts";
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_FLEET_DATA = FLEET_DATA_DIR;
-const DEFAULT_PACKAGES_DIR = path.join(HERE, "routeros-binaries");
 const PRINT_TIMEOUT_SEC = 25;
 const EXPORT_TIMEOUT_SEC = 120;
 const PING_TIMEOUT_SEC = 20;
@@ -343,7 +334,7 @@ export type DeviceState =
   | "skipped"
   /**
    * RouterOS's own updater has a release downloaded, which installs on the next
-   * reboot and can't be unstaged: left alone, not rebooted. Not a failure.
+   * reboot: left alone, not rebooted. Not a failure (stage --cancel removes it).
    */
   | "update-pending"
   | "failed";
@@ -378,15 +369,8 @@ export interface DeviceRun {
   notes: string[];
   baseline?: Snapshot;
   after?: Snapshot;
-  /** Separate packages staged alongside, to check after the reboot (e.g. "gps"). */
+  /** Every package enabled before the reboot: each must come back enabled on the new version. */
   keeps?: string[];
-  /**
-   * The release was downloaded by RouterOS's own updater, not uploaded by stage:fleet-upgrade;
-   * `targetVersion` is then that release.
-   */
-  stagedByUpdater?: boolean;
-  /** Also fine after the reboot: our own target, staged next to the updater's download. */
-  alsoAccept?: string;
   /**
    * Healthy, but someone should look: a kept package that didn't come back
    * enabled, or a management address that moved.
@@ -401,7 +385,11 @@ export interface RunnerOptions {
   reboot: boolean;
   /** Which versions count as fixed, and the v6/v7 targets: the ones the plan was made with. */
   versions: VersionPolicy;
-  packages: LocalPackage[];
+  /**
+   * The version pin: releases devices have come back healthy on in earlier --reboot runs. Outside
+   * the canary phase only these are rebooted into. Unset: no pin (--allow-unproven-release).
+   */
+  provenVersions?: string[];
   binaryBackup: boolean;
   outDir: string;
   rebootTimeoutSec: number;
@@ -663,8 +651,14 @@ export interface CanaryGate {
   canaries: number;
   /** Why the gate is closed; empty when every canary is recorded healthy. */
   problems: string[];
-  /** Healthy canary results that still have warnings (moved address, a lost package). */
+  /** Healthy canary results that still have warnings (a moved address). */
   warnings: string[];
+  /**
+   * Releases any device has come back healthy on ("upgraded") in an earlier --reboot run, any
+   * plan: the version pin's list. A release MikroTik ships mid-rollout isn't on it until a canary
+   * has taken it.
+   */
+  provenVersions: string[];
 }
 
 /**
@@ -695,6 +689,10 @@ export function checkCanaryGate(plan: UpgradePlan, fleetData: string): CanaryGat
     }
   }
 
+  const proven = new Set<string>();
+  for (const run of latest.values()) {
+    if (run.state === "upgraded" && run.after?.version) proven.add(bareVersion(run.after.version));
+  }
   const problems: string[] = [];
   const warnings: string[] = [];
   for (const canary of canaries) {
@@ -711,7 +709,7 @@ export function checkCanaryGate(plan: UpgradePlan, fleetData: string): CanaryGat
     const detail = [...(run.problems ?? []), ...(run.notes ?? [])].filter(Boolean).join("; ");
     problems.push(`${who}: ${run.state}${detail ? ` (${detail})` : ""}`);
   }
-  return { canaries: canaries.length, problems, warnings };
+  return { canaries: canaries.length, problems, warnings, provenVersions: [...proven].sort() };
 }
 
 export async function preflight(
@@ -766,17 +764,12 @@ export async function preflight(
       run.notes.push(`already on ${snap.version}`);
       return run;
     }
-    const target = upgradeTarget(snap.version, options.versions);
-    if (!target) {
-      run.problems.push(
-        `unexpected version ${snap.version} (${need}): no newer fixed release to install`,
-      );
+    if (need === "unknown") {
+      run.problems.push(`can't read its version (${snap.version || "none"})`);
       return run;
     }
-    run.targetVersion = target;
-    // RouterOS's own updater: its downloads aren't in the file listing, but install on the next
-    // reboot and can't be taken back (NN4462, Dec 2026). A patched release: it's staged, reboot
-    // into it. Anything else: leave the device alone; not a failure.
+    // RouterOS's own updater staged it (pnpm stage:fleet-upgrade --download). Something else
+    // waiting (an unpatched or testing release, v6 → v7): leave the device alone; not a failure.
     const update = parseUpdateState(await session.run("updateStatus", PRINT_TIMEOUT_SEC));
     const decision = judgeUpdate(update, snap.version, options.versions);
     if (decision.kind === "skip") {
@@ -786,65 +779,37 @@ export async function preflight(
     }
     const updateProblem = updateStateProblem(update);
     if (updateProblem) run.problems.push(updateProblem);
-    const byUpdater = decision.kind === "use";
-    if (byUpdater) {
-      run.stagedByUpdater = true;
+    else if (decision.kind === "none") {
+      run.problems.push("nothing downloaded to install (pnpm stage:fleet-upgrade --download)");
+    } else {
       run.targetVersion = decision.version;
       run.notes.push(decision.note);
+      // The version pin: outside the canary phase, only a release that's been through the fleet.
+      const proven = options.provenVersions;
+      if (proven && device.phase !== "canary" && !proven.includes(decision.version)) {
+        run.problems.push(
+          `${decision.version} hasn't come back healthy on any device yet (proven: ${proven.length ? proven.join(", ") : "none"}); let the canaries take it first, or --canary-override`,
+        );
+      }
+    }
+    // A package file would install on the same reboot, next to (or instead of) the download.
+    for (const file of await session.listRoot(PRINT_TIMEOUT_SEC)) {
+      if (file.isDirectory || !file.name.toLowerCase().endsWith(".npk")) continue;
+      run.problems.push(
+        `a package file is waiting to install: ${file.name} (pnpm stage:fleet-upgrade --remove-uploads)`,
+      );
     }
     // Who to ask if it comes back somewhere else; not worth failing preflight over.
     if (run.dhcp) {
       const seen = await session.run("neighbors", PRINT_TIMEOUT_SEC).catch(() => "");
       run.finders = findersFor(device.via, parseNeighbors(seen), run.address ?? device.host);
     }
-
-    const pkg = mainPackage(options.packages, snap.arch, target);
+    // The download upgrades every installed package together; all must come back after.
+    const enabled = [...(await enabledPackages(session)).keys()];
+    run.keeps = enabled;
     const major = parseRosVersion(snap.version)?.major ?? 6;
-    const extraNames = extraPackageNames([...(await enabledPackages(session)).keys()], major);
-    const extras = extraPackagesFor(options.packages, snap.arch, target, extraNames);
-    const wanted = pkg ? [pkg, ...extras] : [];
-    const files = await session.listRoot(PRINT_TIMEOUT_SEC);
-    // Only our own uploads are trusted: any other .npk blocks the device, whatever its version.
-    for (const file of files) {
-      if (file.isDirectory || !file.name.toLowerCase().endsWith(".npk")) continue;
-      const ours = wanted.find((p) => p.name === file.name);
-      if (ours) {
-        if (file.size !== ours.size) {
-          run.problems.push(`staged ${file.name} is ${file.size} bytes, expected ${ours.size}`);
-        }
-      } else run.problems.push(`unexpected package waiting to install: ${file.name}`);
-    }
-    const oursStaged = wanted.some((p) => files.some((f) => f.name === p.name));
-    if (byUpdater && !oursStaged) {
-      // Nothing of ours to upload. The updater upgrades every installed package (wireless,
-      // gps…) together, so they're all kept, and checked after the reboot.
-      if (extraNames.length) run.keeps = extraNames;
-    } else {
-      // Ours is staged (alone, or next to the updater's download): it must be complete, since
-      // it may be the one that installs.
-      if (!pkg) run.problems.push(`no ${target} package for architecture ${snap.arch}`);
-      for (const p of wanted) {
-        if (!files.some((f) => f.name === p.name)) {
-          run.problems.push(
-            `${p.name} isn't staged (pnpm stage:fleet-upgrade --upload)${p.extra ? `; without it the device would lose ${p.extra}` : ""}`,
-          );
-        }
-      }
-      if (extras.length) run.keeps = extras.map((p) => p.extra as string);
-      if (byUpdater) {
-        // Which of the two RouterOS installs isn't certain (NN4462: the updater's). Both are
-        // patched: accept either after the reboot.
-        run.alsoAccept = target;
-        run.notes.push(`our ${target} is staged too; either may install`);
-      }
-    }
-    const lost = extraNames.filter((name) => !run.keeps?.includes(name));
-    if (lost.length) {
-      const message = `will lose ${lost.join(", ")} (not staged alongside)`;
-      // On v7 a lost package can be the radio stack: don't reboot into that.
-      if (major >= 7) run.problems.push(message);
-      else run.notes.push(message);
-    }
+    const extras = extraPackageNames(enabled, major);
+    if (extras.length) run.notes.push(`extra packages: ${extras.join(", ")}`);
     if (run.problems.length) return run;
 
     const base = path.join(options.outDir, `${device.nn ?? "x"}-${fileSafe(device.host)}`);
@@ -993,11 +958,10 @@ export async function rebootAndVerify(
     run.problems.push("no target version was recorded at preflight");
     return;
   }
-  const accepted = [target, ...(run.alsoAccept ? [run.alsoAccept] : [])];
   const cameBackOn = snap.version;
-  if (!accepted.some((version) => isVersion(cameBackOn, version))) {
+  if (!isVersion(cameBackOn, target)) {
     run.state = "failed";
-    run.problems.push(`came back on ${cameBackOn}, not ${accepted.join(" or ")}`);
+    run.problems.push(`came back on ${cameBackOn}, not ${target}`);
     return;
   }
 
@@ -1056,28 +1020,29 @@ export async function rebootAndVerify(
       return;
     }
   }
-  run.settledAfterSec = Math.round(elapsed());
-  run.state = "upgraded";
-
-  // ── Kept packages (gps…): a warning, not a failure ─────────────────────
+  // ── Packages: every one enabled before must be enabled on the new version ──
+  // A lost package is lost functionality (a radio, gps, tr069-client…): a failure, which
+  // stops the run before the next device.
   if (run.keeps?.length) {
+    let lost: string[];
     try {
       const session = await open();
       try {
-        // Against what it came back on: our target, or the updater's release.
-        const lost = lostPackages(
-          run.keeps,
-          await enabledPackages(session),
-          cameBackOn.split(/\s+/)[0],
-        );
-        warn(run, ...lost);
+        lost = lostPackages(run.keeps, await enabledPackages(session), bareVersion(cameBackOn));
       } finally {
         session.close();
       }
     } catch (error) {
-      warn(run, `couldn't check ${run.keeps.join(", ")}: ${errorMessage(error)}`);
+      lost = [`couldn't check its packages: ${errorMessage(error)}`];
+    }
+    if (lost.length) {
+      run.state = "failed";
+      run.problems.push(`upgraded, but lost packages: ${lost.join("; ")}`);
+      return;
     }
   }
+  run.settledAfterSec = Math.round(elapsed());
+  run.state = "upgraded";
 }
 
 function errorMessage(error: unknown): string {
@@ -1397,6 +1362,9 @@ Options:
                             the wave and carries on, anything else stops)
   --canary-override WHY     reboot automatic/attended devices even though the plan's canaries aren't
                             all recorded healthy; WHY is logged and saved in results.json
+  --allow-unproven-release WHY
+                            outside the canary phase, reboot into releases no device has come back
+                            healthy on yet (the version pin); WHY is logged and saved in results.json
   --binary-backup           also save and download a binary backup before rebooting (uses flash)
   --reboot-timeout N        seconds to wait for a device to come back (default 900)
   --settle-timeout N        seconds to wait for OSPF/interfaces/wireless to return (default 600)
@@ -1412,7 +1380,6 @@ Options:
   --plan PLAN               which upgrade plan: a file, its data/<stamp> folder, or its stamp
                             (e.g. 20261202-045946). Default: the newest under data (with a warning
                             if it's over 7 days old)
-  --packages-dir DIR        default routeros-binaries/ next to this script
   --output-dir DIR          default data/upgrade-<stamp>-<dry-run|reboot>`;
 
 async function main(): Promise<void> {
@@ -1430,6 +1397,7 @@ async function main(): Promise<void> {
       "wait-for-window": { type: "boolean", default: false },
       confirm: { type: "boolean", default: false },
       "canary-override": { type: "string" },
+      "allow-unproven-release": { type: "string" },
       "binary-backup": { type: "boolean", default: false },
       "reboot-timeout": { type: "string", default: "900" },
       "settle-timeout": { type: "string", default: "600" },
@@ -1439,7 +1407,6 @@ async function main(): Promise<void> {
       "wireless-ratio": { type: "string", default: "0.8" },
       "max-preflight-failed": { type: "string", default: "0.2" },
       workers: { type: "string", default: "16" },
-      "packages-dir": { type: "string", default: DEFAULT_PACKAGES_DIR },
       "output-dir": { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     } as const,
@@ -1459,12 +1426,6 @@ async function main(): Promise<void> {
   if (Object.values(selection).every((v) => v.length === 0)) {
     throw new Error("Select devices with --phase, --night, --wave, --nn or --host");
   }
-
-  const packagesDir = path.resolve(args["packages-dir"]);
-  const packages = await loadPackages(packagesDir);
-  const sumsPath = path.join(packagesDir, "SHA256SUMS");
-  if (!existsSync(sumsPath)) throw new Error(`${sumsPath} is missing`);
-  verifyPackages(packages, parseChecksums(readFileSync(sumsPath, "utf8")));
 
   const resolvedPlan = resolvePlan(args.plan, DEFAULT_FLEET_DATA);
   const planPath = resolvedPlan.path;
@@ -1498,6 +1459,17 @@ async function main(): Promise<void> {
       console.warn(`WARNING (a --reboot run would refuse): canary gate is closed:\n${gateDetail}`);
   } else if (notCanaries && gate.canaries === 0) {
     console.warn("WARNING: this plan has no canaries; nothing was validated first.");
+  }
+  // The version pin: outside the canary phase, only into releases a device has come back healthy on.
+  const unproven = args["allow-unproven-release"];
+  const provenVersions = unproven ? undefined : gate.provenVersions;
+  if (notCanaries) {
+    if (unproven) console.warn(`WARNING: version pin off (${unproven})`);
+    else {
+      console.log(
+        `Version pin: only releases devices have come back healthy on: ${gate.provenVersions.join(", ") || "none yet"}`,
+      );
+    }
   }
   if (notCanaries && gate.warnings.length > 0) {
     console.warn("Canaries came back with warnings:");
@@ -1537,7 +1509,7 @@ async function main(): Promise<void> {
   const options: WaveOptions = {
     reboot: args.reboot,
     versions,
-    packages,
+    provenVersions,
     binaryBackup: args["binary-backup"],
     outDir,
     rebootTimeoutSec: float(args["reboot-timeout"]),
@@ -1583,6 +1555,7 @@ async function main(): Promise<void> {
         planPath,
         mode,
         ...(overrodeCanaries ? { canaryOverride: override } : {}),
+        ...(unproven ? { allowUnprovenRelease: unproven } : {}),
         result,
       },
       null,

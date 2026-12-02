@@ -6,7 +6,7 @@ lose internet at once. These tools were built for the September 2026 CVEs and re
 | Step | Command | Changes devices? |
 |---|---|---|
 | Plan the waves | `pnpm plan:fleet-upgrade` | No. It doesn't connect to anything |
-| Stage the package | `pnpm stage:fleet-upgrade` | Only with `--upload` / `--unstage`, which add or remove `.npk` files |
+| Stage the release | `pnpm stage:fleet-upgrade` | Only with `--download` / `--cancel` / `--remove-uploads` |
 | Reboot to install | `pnpm upgrade:fleet` | Only with `--reboot` |
 | Check afterwards | `pnpm check:fleet-upgrade` | No. It runs prints, plus a ping from each device |
 
@@ -30,8 +30,9 @@ You need `.env` set up as described in the [top-level README](../README.md), inc
 - `v7.target`: what vulnerable v7 devices get. Prefer a long-term release. It must be newer than the device,
   because RouterOS won't install an older package. A device on a newer beta therefore ends up in manual.
 - When several advisories are open, take the highest fixed version per line across all of them.
-- Put the target's `.npk` files and their `SHA256SUMS` in `routeros-binaries/`. On v7, that means the main
-  package **plus every enabled extra package** (`wireless`, `wifi-qcom`, …).
+- There are no package files to collect: each device downloads its release from MikroTik with RouterOS's own
+  updater (see [Stager](#stager)). `v6.target` / `v7.target` are what the planner reports; a device gets
+  whatever patched release its update channel offers.
 - A plan saves the versions it was made with. If you edit this file mid-round, re-plan to pick up the change.
 
 **2. `planner.json`: NNs that a person decides about.** Each entry needs a reason.
@@ -73,15 +74,15 @@ it's using (`(newest)` or `(NOT the newest plan)`). To use an older plan, pass a
 If you re-plan mid-round, later commands pick up the new plan, which can move devices between phases,
 nights and waves. Read it first, or pass `--plan <old stamp>` to keep going with the plan you reviewed.
 
-### 1. Stage the package
+### 1. Stage the release
 
 ```bash
-pnpm stage:fleet-upgrade --phase canary,automatic,attended                          # check only
-pnpm stage:fleet-upgrade --phase canary,automatic,attended --upload  # upload
+pnpm stage:fleet-upgrade --phase canary                # check only
+pnpm stage:fleet-upgrade --phase canary --download     # each device downloads its release from MikroTik
 ```
 
-Staging can happen any time before the upgrade. A staged device installs the package on its next reboot.
-(upload could be replaced with `/system package update download`)
+A staged device installs the download on its next reboot, whatever causes it (a power cut, the watchdog). So
+download on the day of the reboot, phase by phase, and `--cancel` to postpone.
 
 ### 2. Dry run
 
@@ -102,8 +103,14 @@ pnpm upgrade:fleet --phase automatic --reboot
 pnpm upgrade:fleet --phase attended --reboot     # its own night; read "The attended night" first
 ```
 
+Download each phase first (`pnpm stage:fleet-upgrade --phase automatic --download`).
+
 These refuse to run until every canary has an `upgraded` result from a `--reboot` run (the **canary gate**).
 `--canary-override "reason"` bypasses the gate, and the reason is recorded in `results.json`.
+
+They also only reboot into a release some device has already come back healthy on, in any earlier `--reboot`
+run (the **version pin**). If MikroTik ships a new release on the channel mid-rollout, devices that download
+it wait in preflight until a canary has taken it. `--allow-unproven-release "reason"` lifts the pin.
 
 ### 5. Afterwards
 
@@ -182,54 +189,39 @@ How it plans:
 | What | Command |
 |---|---|
 | Check only (the default) | `pnpm stage:fleet-upgrade --phase canary` |
-| Upload and verify | `pnpm stage:fleet-upgrade --phase canary --upload` |
-| Remove our package | `pnpm stage:fleet-upgrade --nn 227 --unstage` |
-| Also remove older `routeros-*.npk` uploads | `pnpm stage:fleet-upgrade --nn 369 --unstage --remove-stale` |
-| v6 device with extra packages, letting them go | `pnpm stage:fleet-upgrade --host 10.69.73.25 --upload --allow-extra-packages` |
-| Without a plan: every vulnerable device in a survey | `pnpm stage:fleet-upgrade --from-survey data/<stamp> --all-vulnerable --upload` |
-| Show local package checksums | `pnpm stage:fleet-upgrade --print-checksums` |
+| Download | `pnpm stage:fleet-upgrade --phase canary --download` |
+| From the stable channel instead of long-term | `pnpm stage:fleet-upgrade --phase canary --download --channel stable` |
+| Undo: cancel the download, delete package files | `pnpm stage:fleet-upgrade --nn 227 --cancel` |
+| Delete package files left by the old upload-based staging | `pnpm stage:fleet-upgrade --phase automatic --remove-uploads` |
+| Without a plan: every vulnerable device in a survey | `pnpm stage:fleet-upgrade --from-survey data/<stamp> --all-vulnerable --download` |
 
-Before uploading to a device, the stager checks that:
+The stager uses **RouterOS's own updater** (`/system package update`). Tested on real devices in Dec 2026:
 
-- the identity matches and the device still needs the upgrade;
-- there's a package for its architecture;
-- no other `.npk` is waiting to install;
-- there's enough space. On RAM-disk devices (most OmniTiks and SXTs), 32 MiB must still be free afterwards
-  (`--ram-headroom-mib`). Otherwise the fleet's `low-memory.reboot` script would reboot the device, and install
-  the package, between 02:00 and 03:00.
+- The download upgrades **every installed package** together: `routeros` and all enabled extra packages
+  (`wireless`, `wifi-qcom`, `gps`, `tr069-client`…). Shown on v7 (NN168 with `wifi-qcom`, NN4462 with
+  `wireless`) and on v6 (a spare OmniTIK with ten extra packages, all back on 6.49.23 and enabled).
+- The download isn't a file: `/file print` and SFTP don't show it. On RAM-disk devices (most OmniTiks and SXTs)
+  it's held in RAM until the reboot.
+- `/system package update cancel` removes a finished download.
 
-**Extra packages** are packages that aren't part of the main one, such as `gps` or `wireless`:
+`--download`, per device:
 
-- If `routeros-binaries/` has a matching `<name>-<target>-<arch>.npk`, it's staged alongside. This is how the
-  Cubes keep `gps`.
-- On v6, any other extra package (such as `tr069-client`) blocks the device unless you pass
-  `--allow-extra-packages`.
-- On v7, a missing extra package always blocks the device, because without `wireless` or `wifi-qcom` it would
-  lose its radios.
+1. Checks that the identity matches and the device still needs the upgrade.
+2. Checks that nothing else waits to install: no `.npk` file in the root directory (`--remove-uploads` deletes
+   old ones), and no other download. A download of a release we wouldn't upgrade to (unpatched, testing, older,
+   or v6 → v7) is reported as `update-pending` and left alone; `--cancel` removes it.
+3. Checks there's room, using an estimate of the download (main package plus extra packages). On RAM-disk
+   devices, 32 MiB must still be free afterwards (`--ram-headroom-mib`). Otherwise the fleet's
+   `low-memory.reboot` script would reboot the device, and install the download, between 02:00 and 03:00.
+4. Sets the update channel (`--channel`, default `long-term`; never `upgrade`, `testing` or `development`) and
+   checks for updates. Only a **patched release** (`versions.json`), **newer** than installed, on the **same
+   major version** is downloaded. It needn't be the planner's target: 7.24.6 is fine, since 7.24 is fixed from
+   7.24.3.
+5. Downloads, and checks the status says `Downloaded`. A download that doesn't finish is cancelled.
+6. Measures free RAM (or flash) again. If the real download left too little, it's cancelled.
 
-**RouterOS's own updater:** if a device has already downloaded a release through `/system package update`,
-that release installs on the next reboot, and it can't be reliably removed. (NN4462 came back on 7.25.1
-instead of 7.24.7.) The download doesn't show up as a file, so the stager reads
-`/system package update print`:
-
-- **A patched release, finished downloading** (`status: Downloaded…`): the device is `staged-by-updater`,
-  and nothing is uploaded. It needn't be our target: 7.24.6 from the long-term channel is fine, because 7.24
-  is fixed from 7.24.3 (`versions.json`). It must be newer than what's installed, and on the same major
-  version (no v6 → v7). The updater upgrades every installed package (`wireless`, `gps`…) together.
-- **Anything else** (an unpatched or older release, a v6 → v7 jump, a testing release, or still
-  downloading): the device is `update-pending` and left alone. This doesn't count as blocked.
-- **Unreadable:** the device is blocked, since a pending download can't be ruled out.
-
-Only the updater's own download is trusted, as RouterOS reports it. Next to it, only our own complete upload
-is allowed (in which case either may install); any other `.npk` file blocks the device, whatever its
-version.
-
-**Uploads:**
-
-- Every upload is size-checked and read back for a SHA-256 comparison. If anything fails, everything uploaded
-  to that device in this run is deleted.
-- Reruns skip packages that are already staged.
-- `*.auto.npk` names are never used, because RouterOS would install those immediately.
+A device that already has a patched release downloaded is `already-downloaded`. The summary lists which
+releases are waiting on how many devices.
 
 ## Runner
 
@@ -242,18 +234,17 @@ version.
 
 For each wave, the runner:
 
-1. **Runs preflight.** It checks identity, that the device still needs the upgrade, and that exactly our
-   package is staged. It saves the config export, and `--binary-backup` also saves a binary backup. It then
-   records a baseline: OSPF neighbours, running interfaces, wireless peers and internet pings.
+1. **Runs preflight.** It checks identity, that the device still needs the upgrade, that the updater has a
+   patched release downloaded, and that no `.npk` file is waiting next to it. Outside the canary phase, the
+   release must pass the version pin. It saves the config export, and `--binary-backup` also saves a binary
+   backup. It then records a baseline: OSPF neighbours, running interfaces, wireless peers, internet pings, and
+   every enabled package.
    - A device that fails preflight is left out of the wave. If more than 20% of the wave fails
      (`--max-preflight-failed`), the run stops.
-   - A device whose updater has a patched release downloaded counts as staged, with no upload of ours
-     needed, and is rebooted with the wave. It's checked like any other afterwards, against the updater's
-     version: it must come back on it, back to its baseline, with its extra packages still enabled. If our
-     own upload is staged too, ours must be complete, and coming back on either version is fine.
-   - Devices with any other `update-pending` download are skipped, and don't count as failures.
+   - Devices with an `update-pending` download (a release we wouldn't upgrade to) are skipped, and don't count
+     as failures.
 2. **Reboots** every device that passed, all at once.
-3. **Waits for each device to come back** on the target version (`--reboot-timeout`, default 900 s).
+3. **Waits for each device to come back** on the downloaded release (`--reboot-timeout`, default 900 s).
    - A device that couldn't be sent the reboot is `not-rebooted`. That isn't a failure, and the next run
      picks it up.
    - A device whose management IP comes from DHCP (such as a member SXT) may come back at a new address. The
@@ -270,8 +261,8 @@ For each wave, the runner:
 5. **Checks internet**, the check that matters most. It pings 1.1.1.1 (or 8.8.8.8) from the device and, for a
    bridged radio, from the node's router. Every path that worked before the reboot must work again within
    `--internet-timeout` (180 s).
-6. **Checks extra packages.** It confirms that packages staged alongside (`gps`) came back enabled. If not,
-   that's a warning, not a failure.
+6. **Checks packages.** Every package enabled before the reboot must be enabled on the new version. A lost
+   package (a radio, `gps`, `tr069-client`…) is lost functionality, so it fails the device.
 7. **Stops after this wave if any device failed.**
 
 Other behaviour:
@@ -295,6 +286,5 @@ It can simulate reboots, failed installs, devices that never come back, and slow
 **Not yet confirmed on real hardware:**
 
 - whether `/system reboot` over SSH asks `[y/N]` (both cases are handled);
-- that a staged `gps` package installs along with the main one (the runner warns if not);
 - the host-key check against real devices;
 - free space on the 16 MB OmniTiks.

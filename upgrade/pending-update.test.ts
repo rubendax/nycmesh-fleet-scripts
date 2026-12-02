@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { judgeUpdate, parseUpdateState, updateStateProblem } from "./pending-update.ts";
+import {
+  estimateDownloadBytes,
+  judgeUpdate,
+  parseUpdateState,
+  releaseProblem,
+  updateStateProblem,
+} from "./pending-update.ts";
 import { TEST_VERSIONS } from "./test-versions.ts";
 
 const downloaded = (latest: string) =>
@@ -16,7 +22,12 @@ describe("parseUpdateState", () => {
          ip-version: auto
   installed-version: 7.25.1
 `;
-    expect(parseUpdateState(raw)).toEqual({ kind: "clear" });
+    expect(parseUpdateState(raw)).toEqual({
+      kind: "clear",
+      channel: "stable",
+      latest: null,
+      status: "",
+    });
     expect(updateStateProblem(parseUpdateState(raw))).toBeNull();
   });
 
@@ -26,7 +37,13 @@ installed-version: 6.49.23
 latest-version: 6.49.24
 status: New version is available
 `;
-    expect(parseUpdateState(raw)).toEqual({ kind: "clear" });
+    // What a check for updates leaves: the release on offer, before downloading it.
+    expect(parseUpdateState(raw)).toEqual({
+      kind: "clear",
+      channel: "long-term",
+      latest: "6.49.24",
+      status: "New version is available",
+    });
   });
 
   it("finds a downloaded release waiting for the reboot (real output, NN730, 2026-12-01)", () => {
@@ -43,6 +60,7 @@ status: New version is available
     const state = parseUpdateState(raw);
     expect(state).toEqual({
       kind: "pending",
+      channel: "long-term",
       latest: "7.24.6",
       status: "Downloaded, please reboot router to upgrade it",
     });
@@ -115,5 +133,31 @@ describe("judgeUpdate", () => {
     expect(
       judge(parseUpdateState("channel: stable\ninstalled-version: 7.20.7\n"), "7.20.7"),
     ).toEqual({ kind: "none" });
+  });
+});
+
+describe("releaseProblem", () => {
+  it("accepts patched releases newer than installed, on the same major version", () => {
+    expect(releaseProblem("6.49.23", "6.49.18 (long-term)", TEST_VERSIONS)).toBeNull();
+    expect(releaseProblem("7.24.7", "7.20.7", TEST_VERSIONS)).toBeNull();
+    expect(releaseProblem("7.24.6", "7.23rc3 (testing)", TEST_VERSIONS)).toBeNull();
+  });
+
+  it("says why anything else isn't", () => {
+    expect(releaseProblem("6.49.22", "6.49.18", TEST_VERSIONS)).toBe("not a patched release");
+    expect(releaseProblem("7.24.7", "6.49.18", TEST_VERSIONS)).toBe("a jump from v6 to v7");
+    expect(releaseProblem("7.24.7", "7.26beta5", TEST_VERSIONS)).toBe("not newer than 7.26beta5");
+    expect(releaseProblem("7.25rc1", "7.20.7", TEST_VERSIONS)).toBe("a testing release");
+    expect(releaseProblem(null, "7.20.7", TEST_VERSIONS)).toBe("a version we can't read");
+  });
+});
+
+describe("estimateDownloadBytes", () => {
+  it("counts the main package for the architecture plus the extra packages", () => {
+    const MiB = 1024 * 1024;
+    expect(estimateDownloadBytes(6, "mipsbe", [])).toBe(12 * MiB);
+    expect(estimateDownloadBytes(6, "mipsbe", ["gps", "tr069-client"])).toBe(18 * MiB);
+    expect(estimateDownloadBytes(7, "arm", ["wifi-qcom"])).toBe(24 * MiB);
+    expect(estimateDownloadBytes(7, "sparc", [])).toBe(17 * MiB);
   });
 });

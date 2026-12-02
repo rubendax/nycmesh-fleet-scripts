@@ -77,10 +77,24 @@ export class FakeRouterOs {
     "interface=wlan2 mac-address=60:30:D4:69:E5:12 ap=no wds=no bridge=no uptime=3h",
   ];
   /**
-   * Extra `/system package update print` lines, e.g. a downloaded release:
-   * ["latest-version: 7.25.1", "status: Downloaded, please reboot router to upgrade it"].
+   * RouterOS's own updater (`/system package update`), as tested on real devices (Dec 2026):
+   * a download isn't a file, is held in RAM, upgrades every installed package on the next
+   * reboot, and `cancel` removes it.
    */
-  updateStatus: string[] = [];
+  updateChannel = "stable";
+  /** What each channel offers. Default: 6.49.23 for a v6 device, 7.24.7 for v7. */
+  updateOffers: Record<string, string> = {};
+  /** The latest release a check for updates found (or a download fetched). */
+  updateChecked: string | null = null;
+  /** The release downloaded and waiting for the reboot. */
+  updateDownloaded: string | null = null;
+  /** A download that never finishes: the status says so. */
+  downloadFails = false;
+  private downloadStarted = false;
+  /** RAM a download holds until the reboot (MiB). */
+  downloadMiB = 12;
+  /** Packages the updater leaves behind (disabled after the reboot): a lost package, for tests. */
+  updaterDrops: string[] = [];
   /** `/ip neighbor print terse`, as lines without the index. */
   neighbors: string[] = [];
   /** `/ip address print terse`. Default: a static 10.69.0.<nn>/16, like a node router. */
@@ -190,17 +204,18 @@ export class FakeRouterOs {
       }
       // RouterOS's own updater: its download wins over staged files (NN4462, Dec 2026), and
       // upgrades every installed package together.
-      const downloaded = this.updateStatus.some((l) => /^status: Downloaded/i.test(l))
-        ? /^latest-version: (\S+)/m.exec(this.updateStatus.join("\n"))?.[1]
-        : undefined;
+      const downloaded = this.updateDownloaded;
       if (downloaded) {
         if (!this.failInstall) {
           const all = new Map<string, string>();
-          for (const m of this.packages.matchAll(/name=(\S+)/g)) all.set(m[1], "");
-          this.version = `${downloaded} (long-term)`;
+          for (const m of this.packages.matchAll(/name=(\S+)/g)) {
+            if (!this.updaterDrops.includes(m[1])) all.set(m[1], "");
+          }
+          this.version = `${downloaded} (${this.updateChannel})`;
           this.packages = this.installed(downloaded, all);
         }
-        this.updateStatus = [];
+        this.updateDownloaded = null;
+        this.updateChecked = null;
         if (staged) this.files.delete(staged);
         for (const p of extras.values()) this.files.delete(p);
       } else if (staged) {
@@ -235,6 +250,46 @@ export class FakeRouterOs {
         return `${index} X name=${name} version=${m[4]}${rest}`;
       })
       .join("\n");
+  }
+
+  private offer(): string {
+    return (
+      this.updateOffers[this.updateChannel] ??
+      (this.version.startsWith("6.") ? "6.49.23" : "7.24.7")
+    );
+  }
+
+  private setChannel(channel: string): string {
+    this.updateChannel = channel;
+    this.updateChecked = null;
+    this.downloadStarted = false;
+    return "";
+  }
+
+  private updatePrint(): string {
+    const installed = this.version.split(" ")[0];
+    const latest = this.updateDownloaded ?? this.updateChecked;
+    const status = this.updateDownloaded
+      ? "Downloaded, please reboot router to upgrade it"
+      : this.downloadFails && this.downloadStarted
+        ? "Downloading... (12%)"
+        : latest && latest !== installed
+          ? "New version is available"
+          : latest
+            ? "System is already up to date"
+            : "";
+    return [
+      `channel: ${this.updateChannel}`,
+      `installed-version: ${installed}`,
+      ...(latest ? [`latest-version: ${latest}`] : []),
+      ...(status ? [`status: ${status}`] : []),
+      "",
+    ].join("\n");
+  }
+
+  private freeMemoryNow(): string {
+    const base = Number.parseFloat(this.freeMemory);
+    return `${(base - (this.updateDownloaded ? this.downloadMiB : 0)).toFixed(1)}MiB`;
   }
 
   /** RouterOS `/ping` output, answered or not. */
@@ -275,20 +330,31 @@ export class FakeRouterOs {
         [
           `uptime: ${this.uptime()}`,
           `version: ${this.version}`,
-          `free-memory: ${this.freeMemory}`,
+          `free-memory: ${this.freeMemoryNow()}`,
           `free-hdd-space: ${this.freeHdd}`,
           `architecture-name: ${this.arch}`,
           "board-name: OmniTIK 5 PoE ac",
           "",
         ].join("\n"),
       "/system package print terse": () => this.packages,
-      "/system package update print": () =>
-        [
-          "channel: long-term",
-          `installed-version: ${this.version.split(" ")[0]}`,
-          ...this.updateStatus,
-          "",
-        ].join("\n"),
+      "/system package update print": () => this.updatePrint(),
+      "/system package update set channel=long-term": () => this.setChannel("long-term"),
+      "/system package update set channel=stable": () => this.setChannel("stable"),
+      "/system package update check-for-updates": () => {
+        this.updateChecked = this.offer();
+        return this.updatePrint();
+      },
+      "/system package update download": () => {
+        this.updateChecked = this.offer();
+        this.downloadStarted = true;
+        if (!this.downloadFails && this.updateChecked) this.updateDownloaded = this.updateChecked;
+        return this.updatePrint();
+      },
+      "/system package update cancel": () => {
+        this.updateDownloaded = null;
+        this.downloadStarted = false;
+        return "";
+      },
       "/interface print terse": () => this.interfaces,
       "/routing ospf neighbor print terse": () => (this.settled() ? this.ospfNeighbors : ""),
       "/interface wireless registration-table print stats terse": () =>

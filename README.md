@@ -13,7 +13,7 @@ fleet-wide config fixes.
 |---|---|---|
 | [`survey/`](survey/README.md) | Inventories every MikroTik reachable through OSPF, and records SSH host keys. Every other tool starts from this. Includes a vulnerability report. | No |
 | [`audit/`](audit/README.md) | Looks for signs of compromise: rogue users, exploit log lines, unusual scripts | No |
-| [`upgrade/`](upgrade/README.md) | Upgrades RouterOS in planned waves: plan, stage, reboot, check | Only with `--upload` / `--reboot` |
+| [`upgrade/`](upgrade/README.md) | Upgrades RouterOS in planned waves: plan, stage, reboot, check | Only with `--download` / `--cancel` / `--reboot` |
 | [`fixes/`](fixes/README.md) | Fixes one config problem each: `meshaddr-accept`, `bridge-filters`, `graphing` | Only with `--apply` |
 | `doctor/` | Checks this machine's setup | No |
 | `lib/` | Shared code. `lib/routeros/` is the only code that opens SSH connections | — |
@@ -71,7 +71,7 @@ data you mean to use.
 | The devices | everything | SSH with the fleet login |
 | MeshDB | survey (to skip supernodes and POPs), planner (active installs) | `MESHDB_API_TOKEN` |
 | UISP (optional) | planner (counts routerless nodes under their AP's node) | `UISP_*` |
-| RouterOS packages | stager, runner | `upgrade/routeros-binaries/`, checked against `SHA256SUMS` |
+| RouterOS releases | stager | Each device downloads from MikroTik with RouterOS's own updater (`/system package update`) |
 
 ## Device access
 
