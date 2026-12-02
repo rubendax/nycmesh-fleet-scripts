@@ -73,8 +73,8 @@ pnpm stage:fleet-upgrade --phase canary,automatic,attended                      
 pnpm stage:fleet-upgrade --plan "$PLAN" --phase canary,automatic,attended --upload  # upload
 ```
 
-Staging can happen any time before the upgrade nights. A staged device installs the package on its next
-reboot, whatever causes that reboot. This is accepted.
+Staging can happen any time before the upgrade. A staged device installs the package on its next reboot.
+(upload could be replaced with `/system package update download`)
 
 ### 2. Dry run
 
