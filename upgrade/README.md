@@ -220,8 +220,11 @@ The stager uses **RouterOS's own updater** (`/system package update`). Tested on
 5. Downloads, and checks the status says `Downloaded`. A download that doesn't finish is cancelled.
 6. Measures free RAM (or flash) again. If the real download left too little, it's cancelled.
 
-A device that already has a patched release downloaded is `already-downloaded`. The summary lists which
-releases are waiting on how many devices.
+A device that already has a patched release downloaded from our channel is `already-downloaded`. A patched
+download from another channel (someone ran `/system package update download` on `stable`, say) is cancelled
+and replaced with one from our channel. The runner never reboots into another channel's download: that device
+is `update-pending` until `--download` replaces it. The summary lists which releases are waiting on how many
+devices.
 
 ## Runner
 
@@ -235,7 +238,8 @@ releases are waiting on how many devices.
 For each wave, the runner:
 
 1. **Runs preflight.** It checks identity, that the device still needs the upgrade, that the updater has a
-   patched release downloaded, and that no `.npk` file is waiting next to it. Outside the canary phase, the
+   patched release downloaded from our channel (`--channel`, default `long-term`, matching the stager), and that
+   no `.npk` file is waiting next to it. Outside the canary phase, the
    release must pass the version pin. It saves the config export, and `--binary-backup` also saves a binary
    backup. It then records a baseline: OSPF neighbours, running interfaces, wireless peers, internet pings, and
    every enabled package.

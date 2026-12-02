@@ -6,9 +6,10 @@
  *
  * Per wave:
  * 1. Preflight, in parallel: the device is who the plan says, still needs the
- *    upgrade, and RouterOS's own updater has a patched release downloaded
- *    (pnpm stage:fleet-upgrade --download), with no .npk file waiting next to
- *    it. Outside the canary phase, that release must be one some device has
+ *    upgrade, and RouterOS's own updater has a patched release downloaded from
+ *    our channel (--channel, default long-term; pnpm stage:fleet-upgrade
+ *    --download), with no .npk file waiting next to it. A download from
+ *    another channel isn't rebooted into: --download replaces it. Outside the canary phase, that release must be one some device has
  *    already come back healthy on in an earlier --reboot run (the version
  *    pin), so a new release from MikroTik goes through the canaries first.
  *    Save its config export locally (and a binary backup with
@@ -103,6 +104,8 @@ import {
 } from "../lib/routeros/parse.ts";
 import type { SshLogin } from "../lib/routeros/readonly-ssh.ts";
 import {
+  CHANNELS,
+  type Channel,
   bareVersion,
   judgeUpdate,
   parseUpdateState,
@@ -383,6 +386,8 @@ export interface DeviceRun {
 
 export interface RunnerOptions {
   reboot: boolean;
+  /** The update channel the stager downloads from: only its downloads are rebooted into. */
+  channel: Channel;
   /** Which versions count as fixed, and the v6/v7 targets: the ones the plan was made with. */
   versions: VersionPolicy;
   /**
@@ -771,8 +776,10 @@ export async function preflight(
     // RouterOS's own updater staged it (pnpm stage:fleet-upgrade --download). Something else
     // waiting (an unpatched or testing release, v6 → v7): leave the device alone; not a failure.
     const update = parseUpdateState(await session.run("updateStatus", PRINT_TIMEOUT_SEC));
-    const decision = judgeUpdate(update, snap.version, options.versions);
-    if (decision.kind === "skip") {
+    const decision = judgeUpdate(update, snap.version, options.versions, options.channel);
+    // Something else waiting, or a patched release from another channel than ours: never rebooted
+    // into. Left alone, not a failure; the stager's --download replaces another channel's download.
+    if (decision.kind === "skip" || decision.kind === "other-channel") {
       run.state = "update-pending";
       run.notes.push(decision.note);
       return run;
@@ -1355,6 +1362,8 @@ Selection (at least one; all given filters must match):
 
 Options:
   --reboot                  actually reboot
+  --channel CHANNEL         the update channel the stager downloaded from: long-term (default) or
+                            stable. A download from any other channel isn't rebooted into
   --window HH:MM-HH:MM      only start waves inside this local-time window (default 03:00-06:00)
   --ignore-window           start waves at any time
   --wait-for-window         started before the window: wait for it to open (at most 12 h), then go
@@ -1392,6 +1401,7 @@ async function main(): Promise<void> {
       nn: { type: "string" },
       host: { type: "string" },
       reboot: { type: "boolean", default: false },
+      channel: { type: "string", default: "long-term" },
       window: { type: "string", default: "03:00-06:00" },
       "ignore-window": { type: "boolean", default: false },
       "wait-for-window": { type: "boolean", default: false },
@@ -1506,8 +1516,13 @@ async function main(): Promise<void> {
     if (!Number.isFinite(n) || n < 0) throw new Error(`Not a number: ${value}`);
     return n;
   };
+  const channel = args.channel as Channel;
+  if (!CHANNELS.includes(channel)) {
+    throw new Error(`--channel must be one of ${CHANNELS.join(", ")}, not ${args.channel}`);
+  }
   const options: WaveOptions = {
     reboot: args.reboot,
+    channel,
     versions,
     provenVersions,
     binaryBackup: args["binary-backup"],

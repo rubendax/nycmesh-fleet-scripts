@@ -87,14 +87,23 @@ export type UpdateDecision =
   | { kind: "none" }
   /** A patched release is downloaded: reboot into it, and expect `version` after. */
   | { kind: "use"; version: string; note: string }
+  /**
+   * A patched release, but downloaded from another channel than ours (someone else's download):
+   * never rebooted into. The stager's --download cancels it and downloads from `channel`.
+   */
+  | { kind: "other-channel"; version: string; from: string; note: string }
   /** Something else is waiting to install: leave the device alone. */
   | { kind: "skip"; note: string };
 
-/** What to do about the updater's state on a device running `installed` (which needs the upgrade). */
+/**
+ * What to do about the updater's state on a device running `installed` (which needs the
+ * upgrade), when the fleet upgrade downloads from `channel`.
+ */
 export function judgeUpdate(
   state: UpdateState,
   installed: string,
   policy: VersionPolicy,
+  channel: Channel,
 ): UpdateDecision {
   if (state.kind !== "pending") return { kind: "none" };
   const what = state.latest ?? "a release";
@@ -106,6 +115,14 @@ export function judgeUpdate(
   const problem = releaseProblem(state.latest, installed, policy);
   if (problem) return skip(problem);
   const version = bareVersion(state.latest as string);
+  if (state.channel !== channel) {
+    return {
+      kind: "other-channel",
+      version,
+      from: state.channel,
+      note: `/system package update has ${version} downloaded from the ${state.channel} channel, not ${channel}; pnpm stage:fleet-upgrade --download replaces it`,
+    };
+  }
   return {
     kind: "use",
     version,

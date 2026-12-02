@@ -24,6 +24,7 @@ const checkOptions: CheckOptions = {
   versions: TEST_VERSIONS,
   spaceMargin: 512 * 1024,
   ramHeadroom: 32 * MiB,
+  channel: "long-term",
 };
 const nothingDownloaded = parseUpdateState("channel: stable\ninstalled-version: 6.49.18\n");
 const downloaded = (latest: string, channel = "long-term") =>
@@ -132,6 +133,14 @@ describe("checkDevice", () => {
     });
   });
 
+  it("would replace a patched download from another channel", () => {
+    const fromStable = check({ update: downloaded("6.49.23", "stable") });
+    expect(fromStable).toMatchObject({ ok: true, downloaded: null, replace: "stable" });
+    expect(fromStable.notes[0]).toMatch(
+      /from the stable channel, not long-term.*--download replaces it/,
+    );
+  });
+
   it("leaves a device alone with something else downloaded, without blocking", () => {
     for (const latest of ["6.49.22", "7.25.1"]) {
       const pending = check({ update: downloaded(latest) });
@@ -198,7 +207,6 @@ describe("stageDevice against a fake RouterOS", () => {
     stageDevice(device, login, {
       ...checkOptions,
       mode,
-      channel: "long-term",
       downloadTimeoutSec: 30,
       pollSec: 0.05,
       sshPort: fake.port,
@@ -275,6 +283,22 @@ describe("stageDevice against a fake RouterOS", () => {
     expect(result.outcome).toBe("blocked");
     expect(result.problems[0]).toMatch(/of RAM free after the download.*cancelled it/);
     expect(fake.updateDownloaded).toBeNull();
+  });
+
+  it("download: replaces a download from another channel with one from long-term", async () => {
+    fake.updateChannel = "stable";
+    fake.updateDownloaded = "6.49.23";
+    expect((await run("check")).outcome).toBe("ready");
+    const result = await run("download");
+    expect(result.outcome).toBe("downloaded");
+    expect(result.notes).toEqual(
+      expect.arrayContaining([
+        "cancelled the 6.49.23 download from the stable channel",
+        "channel stable → long-term",
+      ]),
+    );
+    expect(fake.updateChannel).toBe("long-term");
+    expect(fake.updateDownloaded).toBe("6.49.23");
   });
 
   it("leaves a device with another release downloaded alone", async () => {

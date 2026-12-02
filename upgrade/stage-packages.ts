@@ -144,6 +144,8 @@ export interface CheckOptions {
   spaceMargin: number;
   /** Free RAM to keep after the download on RAM-disk devices (bytes). */
   ramHeadroom: number;
+  /** The update channel the fleet upgrade downloads from: only its downloads are kept. */
+  channel: Channel;
 }
 
 export interface CheckResult {
@@ -153,8 +155,10 @@ export interface CheckResult {
   skip: boolean;
   /** Something else is waiting to install: leave the device alone. */
   updatePending: boolean;
-  /** A patched release is already downloaded: this version. */
+  /** A patched release is already downloaded from our channel: this version. */
   downloaded: string | null;
+  /** A download from another channel (this one), which --download cancels and replaces. */
+  replace: string | null;
   hasFlashDir: boolean;
   /** The estimated download, for the room check (bytes). */
   estimate: number;
@@ -174,6 +178,7 @@ export function checkDevice(
     skip: false,
     updatePending: false,
     downloaded: null,
+    replace: null,
     hasFlashDir: facts.rootFiles.some((f) => f.isDirectory && f.name === "flash"),
     estimate: 0,
     problems,
@@ -191,7 +196,7 @@ export function checkDevice(
     return result;
   }
 
-  const decision = judgeUpdate(facts.update, facts.version, options.versions);
+  const decision = judgeUpdate(facts.update, facts.version, options.versions, options.channel);
   if (decision.kind === "skip") {
     result.updatePending = true;
     notes.push(decision.note);
@@ -201,6 +206,10 @@ export function checkDevice(
   if (updateProblem) problems.push(updateProblem);
   if (decision.kind === "use") {
     result.downloaded = decision.version;
+    notes.push(decision.note);
+  }
+  if (decision.kind === "other-channel") {
+    result.replace = decision.from;
     notes.push(decision.note);
   }
 
@@ -216,7 +225,8 @@ export function checkDevice(
   const extras = extraPackageNames(facts.packages, major);
   if (extras.length) notes.push(`extra packages, downloaded with it: ${extras.join(", ")}`);
   result.estimate = estimateDownloadBytes(major, facts.arch, extras);
-  if (!result.downloaded) {
+  // Replacing a download: cancelling it frees what it holds, and the new one is measured after.
+  if (!result.downloaded && !result.replace) {
     if (result.hasFlashDir) {
       // The root is a RAM disk here; the download is held in RAM until the reboot.
       const needed = result.estimate + options.ramHeadroom;
@@ -286,7 +296,6 @@ export interface DeviceResult {
 
 export interface RunOptions extends CheckOptions {
   mode: Mode;
-  channel: Channel;
   downloadTimeoutSec: number;
   /** Tests only. */
   sshPort?: number;
@@ -432,7 +441,14 @@ export async function stageDevice(
     }
 
     // ── Download ─────────────────────────────────────────────────────────
-    if (facts.update.kind === "clear" && facts.update.channel !== options.channel) {
+    // Someone else's download, from another channel: never rebooted into. Replace it.
+    if (check.replace && facts.update.kind === "pending") {
+      await cancelDownload(session);
+      result.notes.push(
+        `cancelled the ${facts.update.latest ?? "?"} download from the ${check.replace} channel`,
+      );
+    }
+    if (facts.update.kind !== "unknown" && facts.update.channel !== options.channel) {
       await session.run(
         options.channel === "stable" ? "channelStable" : "channelLongTerm",
         PRINT_TIMEOUT_SEC,
@@ -474,7 +490,7 @@ export async function stageDevice(
       after = await readUpdate(session);
     }
     result.downloadSec = Math.round((Date.now() - downloadStarted) / 1000);
-    const decision = judgeUpdate(after, facts.version, options.versions);
+    const decision = judgeUpdate(after, facts.version, options.versions, options.channel);
     if (decision.kind !== "use" || decision.version !== release) {
       const seen =
         after.kind === "unknown" ? after.output : `${after.latest ?? "?"}: ${after.status}`;

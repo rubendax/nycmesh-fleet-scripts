@@ -66,7 +66,7 @@ status: New version is available
     });
     expect(updateStateProblem(state)).toBeNull();
     // 7.24.6 is patched (7.24 is fixed from 7.24.3), though not our 7.24.7 target: use it.
-    expect(judgeUpdate(state, "7.23.5 (long-term)", TEST_VERSIONS)).toMatchObject({
+    expect(judgeUpdate(state, "7.23.5 (long-term)", TEST_VERSIONS, "long-term")).toMatchObject({
       kind: "use",
       version: "7.24.6",
     });
@@ -76,13 +76,15 @@ status: New version is available
     expect(parseUpdateState("bad command name update (line 1 column 17)\n").kind).toBe("unknown");
     expect(parseUpdateState("").kind).toBe("unknown");
     expect(updateStateProblem(parseUpdateState(""))).toMatch(/couldn't read/);
-    expect(judgeUpdate(parseUpdateState(""), "7.20.7", TEST_VERSIONS)).toEqual({ kind: "none" });
+    expect(judgeUpdate(parseUpdateState(""), "7.20.7", TEST_VERSIONS, "long-term")).toEqual({
+      kind: "none",
+    });
   });
 });
 
 describe("judgeUpdate", () => {
   const judge = (state: ReturnType<typeof parseUpdateState>, installed: string) =>
-    judgeUpdate(state, installed, TEST_VERSIONS);
+    judgeUpdate(state, installed, TEST_VERSIONS, "long-term");
 
   it("uses any finished download of a patched release, newer, on the same major version", () => {
     expect(judge(downloaded("7.24.7"), "7.20.7 (long-term)")).toMatchObject({
@@ -127,6 +129,18 @@ describe("judgeUpdate", () => {
     // No version given.
     const unnamed = parseUpdateState("channel: stable\nstatus: Downloaded, please reboot router\n");
     expect(note(unnamed, "7.20.7")).toMatch(/a release pending .*a version we can't read/);
+  });
+
+  it("won't use a patched download from another channel than ours", () => {
+    const stable = parseUpdateState(
+      "channel: stable\nlatest-version: 7.25.2\nstatus: Downloaded, please reboot router to upgrade it\n",
+    );
+    expect(judge(stable, "7.20.7")).toMatchObject({
+      kind: "other-channel",
+      version: "7.25.2",
+      from: "stable",
+    });
+    expect(judgeUpdate(stable, "7.20.7", TEST_VERSIONS, "stable")).toMatchObject({ kind: "use" });
   });
 
   it("has nothing to say when nothing is pending", () => {

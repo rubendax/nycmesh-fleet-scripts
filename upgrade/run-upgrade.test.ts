@@ -279,6 +279,7 @@ async function device(
   const fake = new FakeRouterOs({ identity: `nycmesh-${nn}-omni` });
   // Staged the way the stager does it: RouterOS's own updater has the release downloaded.
   fake.updateDownloaded = "6.49.23";
+  fake.updateChannel = "long-term";
   fake.rebootDownMs = 300;
   setup(fake);
   await fake.listen();
@@ -298,6 +299,7 @@ function options(overrides: Partial<WaveOptions> = {}): WaveOptions {
   const ports = new Map(fakes.map((f) => [`10.69.0.${/(\d+)/.exec(f.identity)?.[1]}`, f.port]));
   return {
     reboot: true,
+    channel: "long-term",
     versions: TEST_VERSIONS,
     binaryBackup: false,
     outDir: mkdtempSync(path.join(tmpdir(), "upgrade-")),
@@ -345,7 +347,7 @@ describe("runWaves", () => {
       targetVersion: "7.24.7",
       keeps: ["routeros", "wireless"],
     });
-    expect(v7.fake.version).toBe("7.24.7 (stable)");
+    expect(v7.fake.version).toBe("7.24.7 (long-term)");
     expect(v7.fake.packages).toMatch(/name=wireless version=7\.24\.7/);
   });
 
@@ -361,7 +363,7 @@ describe("runWaves", () => {
     expect(result.stopReason).toBe("");
     expect(result.devices.map((d) => d.state)).toEqual(["upgraded", "upgraded", "upgraded"]);
     for (const { fake } of [a, b, c]) {
-      expect(fake.version).toBe("6.49.23 (stable)");
+      expect(fake.version).toBe("6.49.23 (long-term)");
       expect(fake.reboots).toBe(1);
       expect(fake.updateDownloaded).toBeNull();
     }
@@ -488,6 +490,17 @@ describe("runWaves", () => {
     expect(pending.fake.commands).not.toContain(UPGRADE_COMMANDS.exportV6);
   });
 
+  it("never reboots into a download from another channel than ours", async () => {
+    const fromStable = await device(2, 1, (f) => {
+      f.updateChannel = "stable";
+    });
+    const result = await runWaves([fromStable.planned], login, options({ maxPreflightFailed: 0 }));
+    expect(result.stopReason).toBeFalsy();
+    expect(result.devices[0].state).toBe("update-pending");
+    expect(result.devices[0].notes.join()).toMatch(/from the stable channel, not long-term/);
+    expect(fromStable.fake.reboots).toBe(0);
+  });
+
   it("reboots into whichever patched release the updater downloaded (7.24.6 from long-term)", async () => {
     const v7 = await device(7, 1, (f) => {
       f.version = "7.20.7 (long-term)";
@@ -498,7 +511,7 @@ describe("runWaves", () => {
     expect(result.stopReason).toBe("");
     expect(result.devices[0]).toMatchObject({ state: "upgraded", targetVersion: "7.24.6" });
     expect(result.devices[0].notes.join()).toMatch(/staged: .* 7\.24\.6 downloaded/);
-    expect(v7.fake.version).toBe("7.24.6 (stable)");
+    expect(v7.fake.version).toBe("7.24.6 (long-term)");
   });
 
   it("fails a device that comes back on another version than was downloaded", async () => {
@@ -823,7 +836,7 @@ describe("runWaves", () => {
     expect(result.devices[0].warnings).toEqual([
       "management address moved from 10.69.0.2 to 10.101.0.2 (DHCP); update records/monitoring",
     ]);
-    expect(target.fake.version).toBe("6.49.23 (stable)");
+    expect(target.fake.version).toBe("6.49.23 (long-term)");
     expect(lines.join("\n")).toMatch(/back after \d+s at 10\.101\.0\.2/);
     // The AP was only ever asked for its neighbour table.
     expect(new Set(ap.commands)).toEqual(new Set(["/ip neighbor print terse"]));
