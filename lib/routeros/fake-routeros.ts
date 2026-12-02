@@ -188,7 +188,22 @@ export class FakeRouterOs {
         const m = /^\/([a-z][a-z0-9-]*?)-(\d+\.\d+(?:\.\d+)?)-[a-z0-9]+\.npk$/.exec(p);
         if (m) extras.set(m[1], p);
       }
-      if (staged) {
+      // RouterOS's own updater: its download wins over staged files (NN4462, Dec 2026), and
+      // upgrades every installed package together.
+      const downloaded = this.updateStatus.some((l) => /^status: Downloaded/i.test(l))
+        ? /^latest-version: (\S+)/m.exec(this.updateStatus.join("\n"))?.[1]
+        : undefined;
+      if (downloaded) {
+        if (!this.failInstall) {
+          const all = new Map<string, string>();
+          for (const m of this.packages.matchAll(/name=(\S+)/g)) all.set(m[1], "");
+          this.version = `${downloaded} (long-term)`;
+          this.packages = this.installed(downloaded, all);
+        }
+        this.updateStatus = [];
+        if (staged) this.files.delete(staged);
+        for (const p of extras.values()) this.files.delete(p);
+      } else if (staged) {
         if (!this.failInstall) {
           const version = /-(\d+\.\d+(?:\.\d+)?)(?:-[a-z0-9]+)?\.npk$/.exec(staged)?.[1] as string;
           this.version = `${version} (stable)`;

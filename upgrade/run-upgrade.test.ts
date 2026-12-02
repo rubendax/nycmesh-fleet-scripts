@@ -491,11 +491,11 @@ describe("runWaves", () => {
     expect(unstaged.fake.reboots + extra.fake.reboots + already.fake.reboots).toBe(0);
   });
 
-  it("leaves a device alone whose own updater has a release downloaded, and carries on (NN4462, 2026-12-01)", async () => {
+  it("leaves a device alone whose own updater has an unpatched release downloaded, and carries on (NN4462, 2026-12-01)", async () => {
     const ok = await device(2, 1);
     const pending = await device(3, 1, (f) => {
       f.updateStatus = [
-        "latest-version: 6.49.24",
+        "latest-version: 6.49.22",
         "status: Downloaded, please reboot router to upgrade it",
       ];
     });
@@ -511,9 +511,125 @@ describe("runWaves", () => {
     expect(states).toEqual({ 2: "upgraded", 3: "update-pending", 4: "upgraded" });
     const run = result.devices.find((d) => d.nn === 3);
     expect(run?.problems).toEqual([]);
-    expect(run?.notes.join()).toMatch(/6\.49\.24 downloaded .*can't be unstaged/);
+    expect(run?.notes.join()).toMatch(
+      /6\.49\.22 pending .*not a patched release.*can't be unstaged/,
+    );
     expect(pending.fake.reboots).toBe(0);
     expect(pending.fake.commands).not.toContain(UPGRADE_COMMANDS.exportV6);
+  });
+
+  it("reboots a device whose own updater has a patched release downloaded, with nothing uploaded", async () => {
+    const v7 = await device(7, 1, (f) => {
+      f.version = "7.20.7 (long-term)";
+      f.packages = " 0   name=routeros version=7.20.7\n 1   name=wireless version=7.20.7\n";
+      f.files.clear();
+      f.updateStatus = [
+        "latest-version: 7.24.6",
+        "status: Downloaded, please reboot router to upgrade it",
+      ];
+    });
+    const result = await runWaves([v7.planned], login, options({ packages: [] }));
+    expect(result.stopReason).toBe("");
+    const run = result.devices[0];
+    expect(run).toMatchObject({
+      state: "upgraded",
+      targetVersion: "7.24.6",
+      stagedByUpdater: true,
+      keeps: ["wireless"],
+      problems: [],
+    });
+    expect(run.alsoAccept).toBeUndefined();
+    expect(run.notes.join()).toMatch(/staged by RouterOS's own updater: .* 7\.24\.6 downloaded/);
+    expect(run.warnings).toBeUndefined();
+    expect(v7.fake.reboots).toBe(1);
+    expect(v7.fake.version).toBe("7.24.6 (long-term)");
+    expect(v7.fake.packages).toMatch(/name=wireless version=7\.24\.6/);
+  });
+
+  it("with our upload staged too, accepts either version after the reboot", async () => {
+    // The plan's devices were staged with 6.49.23 before the volunteer's download of 6.49.24.
+    const both = await device(2, 1, (f) => {
+      f.updateStatus = [
+        "latest-version: 6.49.24",
+        "status: Downloaded, please reboot router to upgrade it",
+      ];
+    });
+    const updaterWins = await runWaves([both.planned], login, options());
+    expect(updaterWins.devices[0]).toMatchObject({
+      state: "upgraded",
+      targetVersion: "6.49.24",
+      alsoAccept: "6.49.23",
+    });
+    expect(updaterWins.devices[0].notes.join()).toMatch(/our 6\.49\.23 is staged too/);
+    expect(both.fake.version).toBe("6.49.24 (long-term)");
+
+    // Had ours installed instead, that's fine too.
+    const oursWins = await device(3, 1, (f) => {
+      f.updateStatus = [
+        "latest-version: 6.49.24",
+        "status: Downloaded, please reboot router to upgrade it",
+      ];
+    });
+    const result = await runWaves(
+      [oursWins.planned],
+      login,
+      options({
+        // The fake's updater "loses": drop the download as the reboot starts.
+        log: (line) => {
+          if (/rebooting/.test(line)) oursWins.fake.updateStatus = [];
+        },
+      }),
+    );
+    expect(result.devices[0].state).toBe("upgraded");
+    expect(oursWins.fake.version).toBe("6.49.23 (stable)");
+  });
+
+  it("with ours staged next to the updater's download, ours must be complete", async () => {
+    const partial = await device(2, 1, (f) => {
+      f.files.set("/routeros-mipsbe-6.49.23.npk", Buffer.alloc(5));
+      f.updateStatus = [
+        "latest-version: 6.49.24",
+        "status: Downloaded, please reboot router to upgrade it",
+      ];
+    });
+    const result = await runWaves([partial.planned], login, options({ maxPreflightFailed: 1 }));
+    expect(result.devices[0].state).toBe("preflight-failed");
+    expect(result.devices[0].problems[0]).toMatch(
+      /staged routeros-mipsbe-6\.49\.23\.npk is 5 bytes/,
+    );
+    expect(partial.fake.reboots).toBe(0);
+  });
+
+  it("still fails a device the updater staged if it comes back on another version", async () => {
+    const odd = await device(2, 1, (f) => {
+      f.files.clear();
+      f.updateStatus = [
+        "latest-version: 6.49.23",
+        "status: Downloaded, please reboot router to upgrade it",
+      ];
+      f.failInstall = true;
+    });
+    const result = await runWaves([odd.planned], login, options());
+    expect(result.devices[0].state).toBe("failed");
+    expect(result.devices[0].problems[0]).toMatch(/came back on 6\.49\.18 .*, not 6\.49\.23/);
+  });
+
+  it("won't reboot a device the updater staged that also has a package file we didn't upload", async () => {
+    // Not even one for the updater's own (patched) version: only the updater's download is trusted.
+    const stray = await device(2, 1, (f) => {
+      f.files.clear();
+      f.files.set("/routeros-mipsbe-6.49.24.npk", Buffer.alloc(5));
+      f.updateStatus = [
+        "latest-version: 6.49.24",
+        "status: Downloaded, please reboot router to upgrade it",
+      ];
+    });
+    const result = await runWaves([stray.planned], login, options({ maxPreflightFailed: 1 }));
+    expect(result.devices[0].state).toBe("preflight-failed");
+    expect(result.devices[0].problems).toEqual([
+      "unexpected package waiting to install: routeros-mipsbe-6.49.24.npk",
+    ]);
+    expect(stray.fake.reboots).toBe(0);
   });
 
   it("fails preflight when it can't read the updater's state", async () => {

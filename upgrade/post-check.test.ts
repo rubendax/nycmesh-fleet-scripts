@@ -4,6 +4,7 @@ import { FakeRouterOs } from "../lib/routeros/fake-routeros.ts";
 import { parsePing } from "../lib/routeros/parse.ts";
 import { CHECK_COMMANDS } from "./check-ssh.ts";
 import { checkDevice, parseDefaultRoute } from "./post-check.ts";
+import { TEST_VERSIONS } from "./test-versions.ts";
 
 describe("parsing", () => {
   it("finds the active default route", () => {
@@ -76,6 +77,18 @@ describe("checkDevice against a fake RouterOS", () => {
     );
     expect(row).toMatchObject({ ok: true, upgraded: false, version: "6.49.18 (long-term)" });
     expect(row.problems).toEqual([]);
+  });
+
+  it("counts another patched version as upgraded, given the policy (RouterOS's own updater)", async () => {
+    fake = new FakeRouterOs({ identity: "nycmesh-730-omni", version: "7.24.6 (long-term)" });
+    fake.replies[CHECK_COMMANDS.defaultRoute] = route;
+    fake.replies[CHECK_COMMANDS.pingCloudflare] = pingOk;
+    await fake.listen();
+    const device = { nn: 730, host: "127.0.0.1", identity: "nycmesh-730-omni" };
+    const exact = await checkDevice(device, login, "7.24.7", fake.port);
+    expect(exact.upgraded).toBe(false);
+    const row = await checkDevice(device, login, "7.24.7", fake.port, TEST_VERSIONS);
+    expect(row).toMatchObject({ ok: true, upgraded: true });
   });
 
   it("fails without a default route or internet, whatever the version", async () => {

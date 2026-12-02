@@ -4,8 +4,17 @@
  * instead of (or on top of) the package we staged. Those downloads don't show
  * up in the root file listing over SFTP, so the `.npk` check misses them
  * (NN4462, Dec 2026: we staged 7.24.7, it came back on 7.25.1). Such a
- * download can't be reliably unstaged, so the tools skip the device instead
- * of failing it.
+ * download can't be reliably unstaged.
+ *
+ * Volunteers then ran `/system package update download` on the long-term
+ * channel across part of the fleet (Dec 2026). So a download is trusted, and
+ * the device rebooted into it, when it's a finished download of a patched
+ * release (versions.json), newer than what's installed, on the same major
+ * version. Anything else pending: the device is left alone, not failed.
+ *
+ * Only the updater's own download is trusted this way, as RouterOS reports it
+ * here. A `.npk` file we didn't upload still blocks the device, whatever its
+ * version.
  *
  * `/system package update print` after `/system package update download`
  * (NN730, 2026-12-01; `/file print` then listed no package at all):
@@ -20,6 +29,7 @@
  */
 
 import { looksLikeCommandError, parseKeyValuePrint } from "../lib/routeros/parse.ts";
+import { type VersionPolicy, compareVersions, parseRosVersion, upgradeNeed } from "./versions.ts";
 
 export type UpdateState =
   | { kind: "clear" }
@@ -30,6 +40,9 @@ export type UpdateState =
 
 /** Downloaded, Downloading…, "please reboot router to upgrade it". */
 const PENDING_STATUS = /download|reboot/i;
+
+/** Finished downloading; "Downloading…" is still in progress. */
+const DOWNLOADED = /^downloaded\b/i;
 
 export function parseUpdateState(raw: string): UpdateState {
   const fields = parseKeyValuePrint(raw);
@@ -43,17 +56,43 @@ export function parseUpdateState(raw: string): UpdateState {
   return { kind: "clear" };
 }
 
-/**
- * Why a device with a pending download is left alone, or null if nothing is waiting.
- * There's no reliable way to take such a download back, so it isn't something
- * to fix: the device is skipped, and installs that release on its next reboot.
- */
-export function pendingUpdateNote(state: UpdateState): string | null {
-  if (state.kind !== "pending") return null;
-  return `RouterOS's updater has ${state.latest ?? "a release"} downloaded (status: "${state.status}"); it installs on the next reboot and can't be unstaged, so this device is left alone`;
+export type UpdateDecision =
+  /** Nothing downloaded, or the state couldn't be read (see updateStateProblem). */
+  | { kind: "none" }
+  /** A patched release the updater downloaded: reboot into it, and expect `version` after. */
+  | { kind: "use"; version: string; note: string }
+  /** Something else is waiting to install: leave the device alone. */
+  | { kind: "skip"; note: string };
+
+/** What to do about the updater's state on a device running `installed` (which needs the upgrade). */
+export function judgeUpdate(
+  state: UpdateState,
+  installed: string,
+  policy: VersionPolicy,
+): UpdateDecision {
+  if (state.kind !== "pending") return { kind: "none" };
+  const what = state.latest ?? "a release";
+  const skip = (why: string): UpdateDecision => ({
+    kind: "skip",
+    note: `RouterOS's updater has ${what} pending (status: "${state.status}"), ${why}; it installs on the next reboot and can't be unstaged, so this device is left alone`,
+  });
+  if (!DOWNLOADED.test(state.status)) return skip("not finished downloading");
+  const latest = parseRosVersion(state.latest ?? undefined);
+  const now = parseRosVersion(installed);
+  if (!latest || !now) return skip("a version we can't read");
+  if (latest.prerelease) return skip("a testing release");
+  if (latest.major !== now.major) return skip(`a jump from v${now.major} to v${latest.major}`);
+  if (compareVersions(latest, now) <= 0) return skip(`not newer than ${installed.split(" ")[0]}`);
+  if (upgradeNeed(state.latest ?? "", policy) !== "fixed") return skip("not a patched release");
+  const version = (state.latest as string).trim().split(/\s+/)[0];
+  return {
+    kind: "use",
+    version,
+    note: `staged by RouterOS's own updater: /system package update has ${version} downloaded, a patched release; rebooting installs it`,
+  };
 }
 
-/** A problem only when we can't tell; a pending download is a skip, not a problem. */
+/** A problem only when we can't tell; a pending download is used or skipped, not a problem. */
 export function updateStateProblem(state: UpdateState): string | null {
   if (state.kind !== "unknown") return null;
   return `couldn't read /system package update, so can't rule out a downloaded update waiting to install: ${state.output || "(no output)"}`;

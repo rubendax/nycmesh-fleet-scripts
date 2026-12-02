@@ -100,7 +100,7 @@ import {
   parseUptime,
 } from "../lib/routeros/parse.ts";
 import type { SshLogin } from "../lib/routeros/readonly-ssh.ts";
-import { parseUpdateState, pendingUpdateNote, updateStateProblem } from "./pending-update.ts";
+import { judgeUpdate, parseUpdateState, updateStateProblem } from "./pending-update.ts";
 import { type Selection, newestPlan, selectDevices } from "./plan.ts";
 import { checkRunnerLocation } from "./planner-config.ts";
 import {
@@ -380,6 +380,13 @@ export interface DeviceRun {
   after?: Snapshot;
   /** Separate packages staged alongside, to check after the reboot (e.g. "gps"). */
   keeps?: string[];
+  /**
+   * The release was downloaded by RouterOS's own updater, not uploaded by stage:fleet-upgrade;
+   * `targetVersion` is then that release.
+   */
+  stagedByUpdater?: boolean;
+  /** Also fine after the reboot: our own target, staged next to the updater's download. */
+  alsoAccept?: string;
   /**
    * Healthy, but someone should look: a kept package that didn't come back
    * enabled, or a management address that moved.
@@ -768,16 +775,23 @@ export async function preflight(
     }
     run.targetVersion = target;
     // RouterOS's own updater: its downloads aren't in the file listing, but install on the next
-    // reboot and can't be taken back (NN4462, Dec 2026). Leave the device alone; not a failure.
+    // reboot and can't be taken back (NN4462, Dec 2026). A patched release: it's staged, reboot
+    // into it. Anything else: leave the device alone; not a failure.
     const update = parseUpdateState(await session.run("updateStatus", PRINT_TIMEOUT_SEC));
-    const pendingNote = pendingUpdateNote(update);
-    if (pendingNote) {
+    const decision = judgeUpdate(update, snap.version, options.versions);
+    if (decision.kind === "skip") {
       run.state = "update-pending";
-      run.notes.push(pendingNote);
+      run.notes.push(decision.note);
       return run;
     }
     const updateProblem = updateStateProblem(update);
     if (updateProblem) run.problems.push(updateProblem);
+    const byUpdater = decision.kind === "use";
+    if (byUpdater) {
+      run.stagedByUpdater = true;
+      run.targetVersion = decision.version;
+      run.notes.push(decision.note);
+    }
     // Who to ask if it comes back somewhere else; not worth failing preflight over.
     if (run.dhcp) {
       const seen = await session.run("neighbors", PRINT_TIMEOUT_SEC).catch(() => "");
@@ -790,6 +804,7 @@ export async function preflight(
     const extras = extraPackagesFor(options.packages, snap.arch, target, extraNames);
     const wanted = pkg ? [pkg, ...extras] : [];
     const files = await session.listRoot(PRINT_TIMEOUT_SEC);
+    // Only our own uploads are trusted: any other .npk blocks the device, whatever its version.
     for (const file of files) {
       if (file.isDirectory || !file.name.toLowerCase().endsWith(".npk")) continue;
       const ours = wanted.find((p) => p.name === file.name);
@@ -799,15 +814,30 @@ export async function preflight(
         }
       } else run.problems.push(`unexpected package waiting to install: ${file.name}`);
     }
-    if (!pkg) run.problems.push(`no ${target} package for architecture ${snap.arch}`);
-    for (const p of wanted) {
-      if (!files.some((f) => f.name === p.name)) {
-        run.problems.push(
-          `${p.name} isn't staged (pnpm stage:fleet-upgrade --upload)${p.extra ? `; without it the device would lose ${p.extra}` : ""}`,
-        );
+    const oursStaged = wanted.some((p) => files.some((f) => f.name === p.name));
+    if (byUpdater && !oursStaged) {
+      // Nothing of ours to upload. The updater upgrades every installed package (wireless,
+      // gps…) together, so they're all kept, and checked after the reboot.
+      if (extraNames.length) run.keeps = extraNames;
+    } else {
+      // Ours is staged (alone, or next to the updater's download): it must be complete, since
+      // it may be the one that installs.
+      if (!pkg) run.problems.push(`no ${target} package for architecture ${snap.arch}`);
+      for (const p of wanted) {
+        if (!files.some((f) => f.name === p.name)) {
+          run.problems.push(
+            `${p.name} isn't staged (pnpm stage:fleet-upgrade --upload)${p.extra ? `; without it the device would lose ${p.extra}` : ""}`,
+          );
+        }
+      }
+      if (extras.length) run.keeps = extras.map((p) => p.extra as string);
+      if (byUpdater) {
+        // Which of the two RouterOS installs isn't certain (NN4462: the updater's). Both are
+        // patched: accept either after the reboot.
+        run.alsoAccept = target;
+        run.notes.push(`our ${target} is staged too; either may install`);
       }
     }
-    if (extras.length) run.keeps = extras.map((p) => p.extra as string);
     const lost = extraNames.filter((name) => !run.keeps?.includes(name));
     if (lost.length) {
       const message = `will lose ${lost.join(", ")} (not staged alongside)`;
@@ -857,6 +887,11 @@ export async function preflight(
 }
 
 /** Reboot a device that passed preflight, wait for it, and check it. Updates `run`. */
+/** "7.24.6 (long-term)" is 7.24.6, but "7.24.60" isn't. */
+function isVersion(reported: string, version: string): boolean {
+  return reported.trim().split(/\s+/)[0] === version;
+}
+
 export async function rebootAndVerify(
   run: DeviceRun,
   login: SshLogin,
@@ -958,9 +993,11 @@ export async function rebootAndVerify(
     run.problems.push("no target version was recorded at preflight");
     return;
   }
-  if (!snap.version.startsWith(target)) {
+  const accepted = [target, ...(run.alsoAccept ? [run.alsoAccept] : [])];
+  const cameBackOn = snap.version;
+  if (!accepted.some((version) => isVersion(cameBackOn, version))) {
     run.state = "failed";
-    run.problems.push(`came back on ${snap.version}, not ${target}`);
+    run.problems.push(`came back on ${cameBackOn}, not ${accepted.join(" or ")}`);
     return;
   }
 

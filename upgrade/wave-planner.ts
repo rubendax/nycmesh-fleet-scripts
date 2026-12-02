@@ -496,8 +496,7 @@ export function planUpgrade(
   }
 
   // The rest are automatic: one per board/architecture class before a second
-  // from any class, then another round, until --canaries. That gives every
-  // model a first night, not just whichever model a volunteer can drive to.
+  // from any class, then another round, until --canaries.
   const canaryClass = (w: Work) =>
     `${w.device.boardName || "unknown board"} (${w.device.architecture || "unknown arch"})`;
   const byClass = new Map<string, Work[]>();

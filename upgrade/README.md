@@ -109,7 +109,8 @@ pnpm plan:fleet-upgrade        # anything left over is the manual list
 
 The check rates each device:
 
-- `ok`: upgraded, with internet.
+- `ok`: upgraded, with internet. Any patched version counts, not just the target, since RouterOS's own
+  updater may have installed another patched release.
 - `old`: not upgraded yet (for example, not staged), but with internet.
 - `FAIL`: unreachable, the wrong device, no default route, or no internet. Only `FAIL` makes the exit code 3.
 
@@ -201,8 +202,20 @@ Before uploading to a device, the stager checks that:
 
 **RouterOS's own updater:** if a device has already downloaded a release through `/system package update`,
 that release installs on the next reboot, and it can't be reliably removed. (NN4462 came back on 7.25.1
-instead of 7.24.7.) The stager marks such devices `update-pending` and leaves them alone. This doesn't count
-as blocked.
+instead of 7.24.7.) The download doesn't show up as a file, so the stager reads
+`/system package update print`:
+
+- **A patched release, finished downloading** (`status: Downloaded…`): the device is `staged-by-updater`,
+  and nothing is uploaded. It needn't be our target: 7.24.6 from the long-term channel is fine, because 7.24
+  is fixed from 7.24.3 (`versions.json`). It must be newer than what's installed, and on the same major
+  version (no v6 → v7). The updater upgrades every installed package (`wireless`, `gps`…) together.
+- **Anything else** (an unpatched or older release, a v6 → v7 jump, a testing release, or still
+  downloading): the device is `update-pending` and left alone. This doesn't count as blocked.
+- **Unreadable:** the device is blocked, since a pending download can't be ruled out.
+
+Only the updater's own download is trusted, as RouterOS reports it. Next to it, only our own complete upload
+is allowed (in which case either may install); any other `.npk` file blocks the device, whatever its
+version.
 
 **Uploads:**
 
@@ -227,7 +240,11 @@ For each wave, the runner:
    records a baseline: OSPF neighbours, running interfaces, wireless peers and internet pings.
    - A device that fails preflight is left out of the wave. If more than 20% of the wave fails
      (`--max-preflight-failed`), the run stops.
-   - Devices with an `update-pending` download are skipped, and don't count as failures.
+   - A device whose updater has a patched release downloaded counts as staged, with no upload of ours
+     needed, and is rebooted with the wave. It's checked like any other afterwards, against the updater's
+     version: it must come back on it, back to its baseline, with its extra packages still enabled. If our
+     own upload is staged too, ours must be complete, and coming back on either version is fine.
+   - Devices with any other `update-pending` download are skipped, and don't count as failures.
 2. **Reboots** every device that passed, all at once.
 3. **Waits for each device to come back** on the target version (`--reboot-timeout`, default 900 s).
    - A device that couldn't be sent the reboot is `not-rebooted`. That isn't a failure, and the next run

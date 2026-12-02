@@ -24,7 +24,7 @@ import type { SshLogin } from "../lib/routeros/readonly-ssh.ts";
 import { type CheckSession, openCheckSession } from "./check-ssh.ts";
 import { type Selection, newestPlan, selectDevices } from "./plan.ts";
 import { loadKnownMoves } from "./run-upgrade.ts";
-import { planVersionPolicy, upgradeTarget } from "./versions.ts";
+import { type VersionPolicy, planVersionPolicy, upgradeNeed, upgradeTarget } from "./versions.ts";
 import type { PlannedDevice, UpgradePlan } from "./wave-planner.ts";
 
 const DEFAULT_FLEET_DATA = FLEET_DATA_DIR;
@@ -67,6 +67,11 @@ export async function checkDevice(
   targetVersion: string,
   /** Tests only. */
   port = 22,
+  /**
+   * Also counts any patched version as upgraded: RouterOS's own updater may have
+   * installed a patched release other than the target.
+   */
+  policy?: VersionPolicy,
 ): Promise<CheckRow> {
   const row: CheckRow = {
     nn: device.nn,
@@ -91,7 +96,9 @@ export async function checkDevice(
     if (device.identity && identity !== device.identity) {
       row.problems.push(`identity is "${identity}", the plan says "${device.identity}"`);
     }
-    row.upgraded = targetVersion !== "" && row.version.startsWith(targetVersion);
+    row.upgraded =
+      (targetVersion !== "" && row.version.split(/\s+/)[0] === targetVersion) ||
+      (policy !== undefined && upgradeNeed(row.version, policy) === "fixed");
 
     const route = parseDefaultRoute(await session.run("defaultRoute", PRINT_TIMEOUT_SEC));
     if (route) row.gateway = `${route.gateway}${route.ospf ? " (ospf)" : ""}`;
@@ -208,7 +215,13 @@ async function main(): Promise<void> {
     Array.from({ length: Math.min(workers, devices.length) }, async () => {
       while (next < devices.length) {
         const device = devices[next++];
-        const row = await checkDevice(device, { username, password }, device.targetVersion);
+        const row = await checkDevice(
+          device,
+          { username, password },
+          device.targetVersion,
+          undefined,
+          policy,
+        );
         rows.push(row);
         console.log(
           `  ${row.ok ? (row.upgraded ? "ok  " : "old ") : "FAIL"} NN ${String(row.nn).padEnd(5)} ${row.host.padEnd(15)} ${row.identity.padEnd(28)} ${row.version.padEnd(17)} up ${fmtUptime(row.uptimeSec).padEnd(7)} gw ${row.gateway.padEnd(20)} ${row.internet}${row.problems.length ? ` — ${row.problems.join("; ")}` : ""}`,

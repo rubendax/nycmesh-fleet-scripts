@@ -63,8 +63,8 @@ import { parseKeyValuePrint, parseSize, parseTerse } from "../lib/routeros/parse
 import type { SshLogin } from "../lib/routeros/readonly-ssh.ts";
 import {
   type UpdateState,
+  judgeUpdate,
   parseUpdateState,
-  pendingUpdateNote,
   updateStateProblem,
 } from "./pending-update.ts";
 import { type Selection, newestPlan, selectDevices } from "./plan.ts";
@@ -226,6 +226,8 @@ export interface CheckResult {
   skip: boolean;
   /** RouterOS's own updater has a release waiting for the reboot: leave the device alone. */
   updatePending: boolean;
+  /** RouterOS's own updater has a patched release downloaded: staged, nothing to upload. */
+  stagedByUpdater: boolean;
   /** Everything we'd stage is already there at the right size. */
   alreadyStaged: boolean;
   package: LocalPackage | null;
@@ -250,6 +252,7 @@ export function checkDevice(
     ok: false,
     skip: false,
     updatePending: false,
+    stagedByUpdater: false,
     alreadyStaged: false,
     package: null,
     extras: [],
@@ -277,11 +280,43 @@ export function checkDevice(
     return result;
   }
   // Not in the root listing, but installs on the next reboot all the same, and can't be
-  // taken back (NN4462, Dec 2026): skip the device rather than block on it.
-  const pendingNote = pendingUpdateNote(facts.update);
-  if (pendingNote) {
+  // taken back (NN4462, Dec 2026). A patched release: staged already, by RouterOS itself.
+  // Anything else: skip the device rather than block on it.
+  const decision = judgeUpdate(facts.update, facts.version, options.versions);
+  if (decision.kind === "skip") {
     result.updatePending = true;
-    notes.push(pendingNote);
+    notes.push(decision.note);
+    return result;
+  }
+  if (decision.kind === "use") {
+    result.stagedByUpdater = true;
+    notes.push(decision.note);
+    // Only our own uploads are trusted next to it (the runner then accepts either version);
+    // any other .npk blocks the device, whatever its version. Nothing more is uploaded.
+    const ourNames = new Map<string, number>();
+    const ourMain = mainPackage(packages, facts.arch, target);
+    if (ourMain) {
+      ourNames.set(ourMain.name, ourMain.size);
+      const extraNames = extraPackageNames(
+        facts.packages,
+        (parseRosVersion(facts.version) as RosVersion).major,
+      );
+      for (const p of extraPackagesFor(packages, facts.arch, target, extraNames)) {
+        ourNames.set(p.name, p.size);
+      }
+    }
+    for (const file of facts.rootFiles) {
+      if (file.isDirectory || !file.name.toLowerCase().endsWith(".npk")) continue;
+      const size = ourNames.get(file.name);
+      if (size === undefined) {
+        problems.push(`another package is waiting to install on the next reboot: ${file.name}`);
+      } else if (file.size !== size) {
+        problems.push(
+          `a partial ${file.name} is there (${file.size} of ${size} bytes); run --unstage first`,
+        );
+      } else notes.push(`our ${file.name} is staged too; either may install`);
+    }
+    result.ok = problems.length === 0;
     return result;
   }
   const updateProblem = updateStateProblem(facts.update);
@@ -364,7 +399,8 @@ export type Outcome =
   | "unstaged"
   | "nothing-to-unstage"
   | "skip" // no longer needs the upgrade
-  | "update-pending" // RouterOS's own updater has a release downloaded: left alone, not a failure
+  | "update-pending" // RouterOS's own updater has something else pending: left alone, not a failure
+  | "staged-by-updater" // RouterOS's own updater has a patched release downloaded: nothing to upload
   | "blocked" // a check failed
   | "error"; // couldn't connect, or something failed mid-way
 
@@ -500,6 +536,10 @@ export async function stageDevice(
     }
     if (check.updatePending) {
       result.outcome = "update-pending";
+      return result;
+    }
+    if (check.stagedByUpdater) {
+      result.outcome = check.ok ? "staged-by-updater" : "blocked";
       return result;
     }
     if (!check.ok || !check.package) {

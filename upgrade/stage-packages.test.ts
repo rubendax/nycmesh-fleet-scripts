@@ -201,10 +201,55 @@ describe("checkDevice", () => {
       },
     });
     expect(pending).toMatchObject({ ok: false, updatePending: true, problems: [], toUpload: [] });
-    expect(pending.notes[0]).toMatch(/7\.25\.1 downloaded .*left alone/);
+    // A v6 device: the updater's 7.25.1 would be a jump to v7.
+    expect(pending.notes[0]).toMatch(/7\.25\.1 pending .*a jump from v6 to v7.*left alone/);
     const unknown = check({ update: { kind: "unknown", output: "bad command name" } });
     expect(unknown.updatePending).toBe(false);
     expect(unknown.problems[0]).toMatch(/couldn't read \/system package update/);
+  });
+
+  it("counts any patched release the updater downloaded as staged, and trusts only our own files next to it", () => {
+    const downloaded = (latest: string) => ({
+      kind: "pending" as const,
+      latest,
+      status: "Downloaded, please reboot router to upgrade it",
+    });
+    // The target, or another patched release (here 6.49.24): staged, nothing to upload.
+    for (const latest of ["6.49.23", "6.49.24"]) {
+      const byUpdater = check({ update: downloaded(latest) });
+      expect(byUpdater).toMatchObject({ ok: true, stagedByUpdater: true, updatePending: false });
+      expect(byUpdater.toUpload).toEqual([]);
+      expect(byUpdater.notes[0]).toMatch(
+        new RegExp(`has ${latest.replace(/\./g, "\\.")} downloaded`),
+      );
+    }
+    // Our own complete upload next to it is fine: either may install.
+    const ours = [{ name: "routeros-mipsbe-6.49.23.npk", size: 12 * MiB, isDirectory: false }];
+    const both = check({ update: downloaded("6.49.24"), rootFiles: ours });
+    expect(both.ok).toBe(true);
+    expect(both.notes).toContain(
+      "our routeros-mipsbe-6.49.23.npk is staged too; either may install",
+    );
+    // Ours, but partial: blocked.
+    const partial = [{ name: "routeros-mipsbe-6.49.23.npk", size: 3 * MiB, isDirectory: false }];
+    expect(check({ update: downloaded("6.49.24"), rootFiles: partial }).problems[0]).toMatch(
+      /partial/,
+    );
+    // Any other package file, even of a patched version, isn't trusted: blocked.
+    for (const name of ["routeros-mipsbe-6.49.19.npk", "routeros-mipsbe-6.49.24.npk"]) {
+      const stray = check({
+        update: downloaded("6.49.24"),
+        rootFiles: [{ name, size: 11 * MiB, isDirectory: false }],
+      });
+      expect(stray.ok).toBe(false);
+      expect(stray.problems[0]).toMatch(/another package/);
+    }
+    // Not patched: left alone.
+    expect(check({ update: downloaded("6.49.22") })).toMatchObject({
+      ok: false,
+      updatePending: true,
+      stagedByUpdater: false,
+    });
   });
 
   it("recognises our package, whole or partial", () => {
@@ -329,7 +374,20 @@ describe("stageDevice against a fake RouterOS", () => {
     fake.files.delete("/wireless-7.20-arm.npk");
   });
 
-  it("doesn't upload to a device whose own updater has a release downloaded", async () => {
+  it("doesn't upload to a device whose own updater has an unusable release downloaded", async () => {
+    fake.updateStatus = [
+      "latest-version: 7.25.1",
+      "status: Downloaded, please reboot router to upgrade it",
+    ];
+    const before = fake.sftpOps.length;
+    const result = await run("upload");
+    fake.updateStatus = [];
+    expect(result.outcome).toBe("update-pending");
+    expect(result.problems).toEqual([]);
+    expect(fake.sftpOps.slice(before).filter((op) => /^open .* w$/.test(op))).toEqual([]);
+  });
+
+  it("uploads nothing when the updater already has a patched release downloaded", async () => {
     fake.updateStatus = [
       "latest-version: 6.49.24",
       "status: Downloaded, please reboot router to upgrade it",
@@ -337,7 +395,7 @@ describe("stageDevice against a fake RouterOS", () => {
     const before = fake.sftpOps.length;
     const result = await run("upload");
     fake.updateStatus = [];
-    expect(result.outcome).toBe("update-pending");
+    expect(result.outcome).toBe("staged-by-updater");
     expect(result.problems).toEqual([]);
     expect(fake.sftpOps.slice(before).filter((op) => /^open .* w$/.test(op))).toEqual([]);
   });
