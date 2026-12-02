@@ -1064,7 +1064,12 @@ export async function rebootAndVerify(
     try {
       const session = await open();
       try {
-        const lost = lostPackages(run.keeps, await enabledPackages(session), target);
+        // Against what it came back on: our target, or the updater's release.
+        const lost = lostPackages(
+          run.keeps,
+          await enabledPackages(session),
+          cameBackOn.split(/\s+/)[0],
+        );
         warn(run, ...lost);
       } finally {
         session.close();

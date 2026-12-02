@@ -582,6 +582,7 @@ describe("runWaves", () => {
     );
     expect(result.devices[0].state).toBe("upgraded");
     expect(oursWins.fake.version).toBe("6.49.23 (stable)");
+    expect(result.devices[0].warnings).toBeUndefined();
   });
 
   it("with ours staged next to the updater's download, ours must be complete", async () => {
