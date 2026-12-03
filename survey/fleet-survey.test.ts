@@ -20,6 +20,7 @@ import {
   type NeighborSeen,
   dedupeBySerial,
   discoveredTargets,
+  isLeaseMiss,
   leaseTargets,
   loadRunRecords,
   macOui,
@@ -275,21 +276,22 @@ describe("DHCP lease targets", () => {
     };
     // The 60 GHz radio announced its MAC (but no address) in a neighbour table.
     const macs = { macs: new Set(["B8:69:F4:4B:20:C0"]), ouis: new Set<string>() };
+    // By MAC only: 10.96.57.10's host name alone (nycmesh-…) isn't enough; Ubiquiti radios
+    // send those too.
     expect(leaseTargets(router, macs)).toEqual([
-      {
-        host: "10.96.57.10",
-        nn: 228,
-        kind: "neighbor",
-        via: "10.69.24.63",
-        routerOsOnly: true,
-      },
       {
         host: "10.70.161.43",
         nn: 2463,
         kind: "neighbor",
         via: "10.69.24.63",
         routerOsOnly: true,
+        fromLease: true,
       },
+    ]);
+    // A host name still gives the NN.
+    const withOui = { macs: new Set<string>(), ouis: new Set(["48:8F:5A"]) };
+    expect(leaseTargets(router, withOui)).toEqual([
+      expect.objectContaining({ host: "10.96.57.10", nn: 228, fromLease: true }),
     ]);
     // A member's TP-Link never is.
     expect(leaseTargets(router, macs).map((t) => t.host)).not.toContain("10.99.126.146");
@@ -327,6 +329,14 @@ describe("DHCP lease targets", () => {
     expect(macOui("nonsense")).toBeNull();
   });
 
+  it("tells a lease candidate that isn't RouterOS from a real failure", () => {
+    expect(isLeaseMiss('not RouterOS (SSH banner "SSH-2.0-dropbear"): not logged in')).toBe(true);
+    expect(isLeaseMiss("no SSH banner from 10.96.1.2 within 20s")).toBe(true);
+    expect(isLeaseMiss("SSH to 10.96.1.2: connect ECONNREFUSED 10.96.1.2:22")).toBe(true);
+    // A RouterOS device that refused the fleet login is ours, and stays in the inventory.
+    expect(isLeaseMiss("All configured authentication methods failed")).toBe(false);
+  });
+
   it("matches leases against MACs from any device's neighbour table", () => {
     const radio: DeviceRecord = {
       host: "10.70.188.83",
@@ -354,7 +364,7 @@ describe("DHCP lease targets", () => {
       leases: parseLeases(raw),
     };
     const hosts = discoveredTargets([radio, router], new Set()).map((t) => t.host);
-    expect(hosts).toEqual(["10.96.57.10", "10.70.161.43"]);
+    expect(hosts).toEqual(["10.70.161.43"]);
   });
 });
 

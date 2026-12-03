@@ -107,6 +107,8 @@ export interface Target {
    * address can be a Linux exit or a member's own router. Its NN then comes from its identity.
    */
   routerOsOnly?: boolean;
+  /** Found from a DHCP lease: if it isn't RouterOS over SSH, it's not recorded (lease-misses.json). */
+  fromLease?: boolean;
 }
 
 export interface NeighborSeen {
@@ -340,6 +342,13 @@ export function parseLeases(raw: string): LeaseSeen[] {
     .filter((l) => PRIVATE_10.test(l.address));
 }
 
+/** A lease candidate's failure that means "not a RouterOS device we can survey", not "broken". */
+export function isLeaseMiss(error: string): boolean {
+  return /not RouterOS|no SSH banner|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|gave up after/.test(
+    error,
+  );
+}
+
 /** A MAC's vendor prefix, with the locally-administered bit cleared (virtual APs set it). */
 export function macOui(mac: string): string | null {
   const bytes = mac.trim().toUpperCase().split(/[:-]/);
@@ -356,10 +365,10 @@ export interface MikrotikMacs {
 }
 
 /**
- * Leases worth surveying: the client looks like ours (host name nycmesh-…, which RouterOS sends
- * as its identity), its MAC is one a MikroTik announced in some neighbour table, or its MAC has
- * a MikroTik vendor prefix. Member routers lease from the same servers (some are MikroTiks), so
- * these are only logged in to if their SSH server is RouterOS (routerOsOnly).
+ * Leases worth surveying: the client's MAC is one a MikroTik announced in some neighbour table,
+ * or has a MikroTik vendor prefix. Not its host name: Ubiquiti radios send nycmesh-… too (991
+ * false matches, Dec 2026); a host name only gives the NN. Member routers lease from the same
+ * servers (some are MikroTiks), so these are only logged in to if their SSH server is RouterOS.
  */
 export function leaseTargets(
   device: DeviceRecord,
@@ -370,10 +379,7 @@ export function leaseTargets(
   return (device.leases ?? []).flatMap((l): Target[] => {
     if (routerAddresses.has(l.address) || l.address === device.host) return [];
     const oui = macOui(l.macAddress);
-    const ours =
-      /^nycmesh-/i.test(l.hostName) ||
-      mikrotik.macs.has(l.macAddress) ||
-      (oui !== null && mikrotik.ouis.has(oui));
+    const ours = mikrotik.macs.has(l.macAddress) || (oui !== null && mikrotik.ouis.has(oui));
     if (!ours) return [];
     return [
       {
@@ -382,6 +388,7 @@ export function leaseTargets(
         kind: "neighbor",
         via,
         routerOsOnly: true,
+        fromLease: true,
         ...(device.kind === "router" ? {} : { seenFrom: device.host }),
       },
     ];
@@ -904,12 +911,20 @@ async function main(): Promise<void> {
     process.exit(130);
   });
 
+  const leaseMisses: { host: string; nn: number | null; via?: string; error?: string }[] = [];
   const surveyOne = async (target: Target, enqueue: (t: Target) => void) => {
     const record = await withDeadline(
       surveyDevice(target, login, { exports: options.exports, outDir }),
       DEVICE_DEADLINE_MS,
       target.host,
     ).catch((error): DeviceRecord => ({ ...target, ok: false, error: message(error) }));
+    // A lease candidate that isn't RouterOS over SSH (SwOS switch, SSH off, not a MikroTik after
+    // all): not a fleet device this tool can survey. Listed in lease-misses.json, not the inventory.
+    if (!record.ok && target.fromLease && isLeaseMiss(record.error ?? "")) {
+      leaseMisses.push({ host: target.host, nn: target.nn, via: target.via, error: record.error });
+      done += 1;
+      return;
+    }
     records.push(record);
     appendFileSync(progressFile, `${JSON.stringify(record)}\n`);
 
@@ -951,6 +966,15 @@ async function main(): Promise<void> {
   }
   clearInterval(heartbeat);
   log(`── ${status()}`);
+  if (leaseMisses.length > 0) {
+    writeFileSync(
+      path.join(outDir, "lease-misses.json"),
+      `${JSON.stringify(leaseMisses, null, 2)}\n`,
+    );
+    notes.push(
+      `${leaseMisses.length} DHCP-lease candidates with a MikroTik MAC aren't RouterOS over SSH (SwOS, SSH off): not surveyed, no password sent; see lease-misses.json.`,
+    );
+  }
 
   const unique = dedupeBySerial(records);
   notes.push(
