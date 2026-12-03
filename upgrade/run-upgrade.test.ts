@@ -16,6 +16,7 @@ import {
   inWindow,
   internetPaths,
   loadKnownMoves,
+  loadStagingBlocks,
   lostPackages,
   minutesUntilWindow,
   missingFromBaseline,
@@ -581,14 +582,45 @@ describe("runWaves", () => {
     expect(odd.fake.reboots).toBe(0);
   });
 
-  it("stops before preflight when too much of a wave fails", async () => {
-    const a = await device(2, 1, (f) => {
+  it("stops before rebooting when too much of a wave can't be reached, and names them", async () => {
+    const gone = await device(2, 1);
+    const b = await device(3, 1);
+    const opts = options();
+    gone.fake.close();
+    const result = await runWaves([gone.planned, b.planned], login, opts);
+    expect(result.devices.find((d) => d.nn === 2)?.unreachable).toBe(true);
+    expect(result.stopReason).toMatch(
+      /1 of 2 devices in wave 1 couldn't be reached in preflight: NN 2 10\.69\.0\.2 \(.+\)\. Check the path/,
+    );
+    expect(result.stopReason).not.toMatch(/network problem/);
+    expect(b.fake.reboots).toBe(0);
+  });
+
+  it("doesn't stop for devices that answer but aren't ready (canaries, 2026-12-03)", async () => {
+    const unstaged = await device(2, 1, (f) => {
       f.updateDownloaded = null;
     });
-    const b = await device(3, 1);
-    const result = await runWaves([a.planned, b.planned], login, options());
-    expect(result.stopReason).toMatch(/failed preflight/);
-    expect(b.fake.reboots).toBe(0);
+    const stray = await device(3, 1, (f) => {
+      f.files.set("/routeros-mipsbe-6.49.19.npk", Buffer.alloc(5));
+    });
+    const ok = await device(4, 1);
+    const result = await runWaves(
+      [unstaged.planned, stray.planned, ok.planned],
+      login,
+      options({
+        stagingBlocks: new Map([
+          ["10.69.0.2", "staging run 20261202-214910 blocked it: not enough free memory"],
+        ]),
+      }),
+    );
+    expect(result.stopReason).toBe("");
+    const states = Object.fromEntries(result.devices.map((d) => [d.nn, d.state]));
+    expect(states).toEqual({ 2: "preflight-failed", 3: "preflight-failed", 4: "upgraded" });
+    expect(result.devices.some((d) => d.unreachable)).toBe(false);
+    expect(result.devices.find((d) => d.nn === 2)?.problems[0]).toBe(
+      "nothing downloaded to install; staging run 20261202-214910 blocked it: not enough free memory",
+    );
+    expect(unstaged.fake.reboots + stray.fake.reboots).toBe(0);
   });
 
   it("won't start a wave outside the window", async () => {
@@ -1076,6 +1108,35 @@ describe("runWaves", () => {
       ]),
     );
     expect(loadKnownMoves(path.join(fleetData, "missing"))).toEqual(new Map());
+  });
+
+  it("remembers why the latest staging run didn't download to a device", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "fleet-"));
+    const run = (stamp: string, mode: string, rows: object[]) => {
+      mkdirSync(path.join(dir, `staging-${stamp}-${mode}`));
+      writeFileSync(
+        path.join(dir, `staging-${stamp}-${mode}`, "results.jsonl"),
+        `${rows.map((r) => JSON.stringify(r)).join("\n")}\n{"host":`,
+      );
+    };
+    const mem = "not enough free memory: 16.1 MiB free, about 44.0 MiB needed";
+    run("20261202-110000", "download", [
+      { host: "10.0.0.1", outcome: "blocked", problems: ["old"] },
+      { host: "10.0.0.2", outcome: "blocked", problems: ["fixed since"] },
+      { host: "10.0.0.3", outcome: "error", problems: ["connect ETIMEDOUT"] },
+    ]);
+    run("20261202-120000", "check", [
+      { host: "10.0.0.1", outcome: "blocked", problems: [mem] },
+      { host: "10.0.0.2", outcome: "ready", problems: [] },
+    ]);
+    // Removing uploads says nothing about the download.
+    run("20261202-130000", "remove-uploads", [{ host: "10.0.0.3", outcome: "removed" }]);
+    const blocks = loadStagingBlocks(dir);
+    expect(Object.fromEntries(blocks)).toEqual({
+      "10.0.0.1": `staging run 20261202-120000 blocked it: ${mem}`,
+      "10.0.0.3": "staging run 20261202-110000 couldn't stage it: connect ETIMEDOUT",
+    });
+    expect(loadStagingBlocks(path.join(dir, "missing")).size).toBe(0);
   });
 
   it("gates later nights on the canaries' recorded results", () => {

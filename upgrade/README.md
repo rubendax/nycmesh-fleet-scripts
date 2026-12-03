@@ -77,7 +77,6 @@ nights and waves. Read it first, or pass `--plan <old stamp>` to keep going with
 ### 1. Stage the release
 
 ```bash
-pnpm stage:fleet-upgrade --phase canary                # check only
 pnpm stage:fleet-upgrade --phase canary --download     # each device downloads its release from MikroTik
 ```
 
@@ -90,7 +89,7 @@ download on the day of the reboot, phase by phase, and `--cancel` to postpone.
 pnpm upgrade:fleet --phase canary      # preflight, baselines and config backups; no reboots
 ```
 
-### 3. Canary night (03:00–06:00)
+### 3. Canary night
 
 ```bash
 pnpm upgrade:fleet --phase canary --reboot
@@ -265,8 +264,12 @@ For each wave, the runner:
    release must pass the version pin. It saves the config export, and `--binary-backup` also saves a binary
    backup. It then records a baseline: OSPF neighbours, running interfaces, wireless peers, internet pings, and
    every enabled package.
-   - A device that fails preflight is left out of the wave. If more than 20% of the wave fails
-     (`--max-preflight-failed`), the run stops.
+   - A device that fails preflight is left out of the wave. If more than 20% of the wave can't be reached
+     at all (no SSH session, or a command timed out; `--max-preflight-failed`), the run stops and names
+     them. Devices that answer but aren't ready (nothing staged, wrong identity, a `.npk` waiting) are left
+     out without counting towards that.
+   - When nothing is downloaded and the latest staging run blocked the device (not enough free memory, say),
+     preflight says why, from that run's results.
    - Devices with an `update-pending` download (a release we wouldn't upgrade to) are skipped, and don't count
      as failures.
 2. **Reboots** every device that passed, all at once.

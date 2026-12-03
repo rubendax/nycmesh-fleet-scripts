@@ -16,8 +16,10 @@
  *    --binary-backup). Record a baseline: OSPF neighbours in Full, running
  *    (non-dynamic, non-wireless) interfaces, wireless registrations.
  *    Devices that fail preflight are left out of the wave, not rebooted. If
- *    more than --max-preflight-failed of the wave fails, the run stops: that
- *    looks like a network problem, not a device problem.
+ *    more than --max-preflight-failed of the wave can't be reached (no SSH
+ *    session, or a command timed out), the run stops: that's more likely the
+ *    path to them than the devices. Devices that answer but aren't ready
+ *    (nothing staged, wrong identity, a package file waiting) don't count.
  * 2. Reboot every device that passed, at once (the planner made sure their
  *    outages don't overlap).
  * 3. Wait for each to come back (its uptime has restarted) on the target
@@ -368,6 +370,11 @@ export interface DeviceRun {
   /** What preflight decided to install on it (the v6 or v7 target for its version). */
   targetVersion?: string;
   state: DeviceState;
+  /**
+   * Preflight couldn't reach it: no SSH session, or a command timed out. Only
+   * these count towards --max-preflight-failed.
+   */
+  unreachable?: boolean;
   problems: string[];
   notes: string[];
   baseline?: Snapshot;
@@ -412,6 +419,8 @@ export interface RunnerOptions {
   movedLookupEverySec?: number;
   /** Plan address → where earlier runs found the device (loadKnownMoves). */
   knownMoves?: Map<string, string>;
+  /** Plan address → why the latest staging run didn't download to it (loadStagingBlocks). */
+  stagingBlocks?: Map<string, string>;
   /** Tests only: where a planned host really listens. */
   connectTo?: (host: string) => { host: string; port: number };
 }
@@ -649,6 +658,41 @@ export function loadKnownMoves(fleetData: string): Map<string, string> {
   return moves;
 }
 
+/**
+ * Plan address → why the latest staging run (--download or --check) under
+ * `fleetData` didn't download to it: blocked by a check, or an error. A later
+ * run that did (or would) download clears it.
+ */
+export function loadStagingBlocks(fleetData: string): Map<string, string> {
+  const blocks = new Map<string, string>();
+  if (!existsSync(fleetData)) return blocks;
+  const runs = readdirSync(fleetData)
+    .filter((name) => /^staging-\d{8}-\d{6}-(download|check)$/.test(name))
+    .sort();
+  for (const name of runs) {
+    const file = path.join(fleetData, name, "results.jsonl");
+    if (!existsSync(file)) continue;
+    const stamp = name.slice("staging-".length, "staging-".length + 15);
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const r = JSON.parse(line) as { host?: string; outcome?: string; problems?: string[] };
+        if (!r.host) continue;
+        if (r.outcome === "blocked" || r.outcome === "error") {
+          const why = (r.problems ?? []).join("; ") || r.outcome;
+          const verb = r.outcome === "blocked" ? "blocked it" : "couldn't stage it";
+          blocks.set(r.host, `staging run ${stamp} ${verb}: ${why}`);
+        } else {
+          blocks.delete(r.host);
+        }
+      } catch {
+        // A torn last line from an interrupted run: skip it.
+      }
+    }
+  }
+  return blocks;
+}
+
 const fileSafe = (text: string) => text.replace(/[^\w.-]+/g, "_");
 
 /** A canary's latest recorded reboot result, from any earlier run under fleetData. */
@@ -787,7 +831,12 @@ export async function preflight(
     const updateProblem = updateStateProblem(update);
     if (updateProblem) run.problems.push(updateProblem);
     else if (decision.kind === "none") {
-      run.problems.push("nothing downloaded to install (pnpm stage:fleet-upgrade --download)");
+      const blocked = options.stagingBlocks?.get(device.host);
+      run.problems.push(
+        blocked
+          ? `nothing downloaded to install; ${blocked}`
+          : "nothing downloaded to install (pnpm stage:fleet-upgrade --download)",
+      );
     } else {
       run.targetVersion = decision.version;
       run.notes.push(decision.note);
@@ -852,6 +901,10 @@ export async function preflight(
     return run;
   } catch (error) {
     run.problems.push(errorMessage(error));
+    // No session at all (a refused host key aside), or the link died mid-way: the path, maybe.
+    if ((!session && !(error instanceof HostKeyError)) || /timed out/i.test(errorMessage(error))) {
+      run.unreachable = true;
+    }
     return run;
   } finally {
     session?.close();
@@ -1170,14 +1223,19 @@ export async function runWaves(
     }
     // Not rebooted this run: anything planned to go after them gets the same warning as a skip.
     for (const run of runs) if (run.state === "update-pending") skipped.add(run.host);
-    const failedPreflight = runs.filter((r) => r.state === "preflight-failed").length;
+    // Devices that answered but aren't ready are just left out; only unreachable ones say
+    // something about the path to the rest of the wave.
+    const unreachable = runs.filter((r) => r.state === "preflight-failed" && r.unreachable);
     const ready = runs.filter((r) => r.state === "ready");
-    if (failedPreflight > Math.max(options.maxPreflightFailed * members.length, 0)) {
+    if (unreachable.length > Math.max(options.maxPreflightFailed * members.length, 0)) {
       runs.forEach(record);
+      const which = unreachable
+        .map((r) => `NN ${r.nn ?? "?"} ${r.host} (${r.problems[0] ?? "no answer"})`)
+        .join(", ");
       return {
         devices: all,
         stoppedAt: wave,
-        stopReason: `${failedPreflight} of ${members.length} devices failed preflight in wave ${wave}; that looks like a network problem`,
+        stopReason: `${unreachable.length} of ${members.length} devices in wave ${wave} couldn't be reached in preflight: ${which}. Check the path from this runner to them (--max-preflight-failed to allow more)`,
       };
     }
 
@@ -1396,7 +1454,9 @@ Options:
                             (default 180)
   --poll N                  seconds between checks (default 15)
   --wireless-ratio R        share of the stable wireless peers (not WDS) that must return (default 0.8)
-  --max-preflight-failed R  stop if more than this share of a wave fails preflight (default 0.2)
+  --max-preflight-failed R  stop if more than this share of a wave can't be reached in preflight
+                            (default 0.2); devices that answer but aren't ready are left out
+                            without counting
   --workers N               devices checked at once (default 16)
   --plan PLAN               which upgrade plan: a file, its data/<stamp> folder, or its stamp
                             (e.g. 20261202-045946). Default: the newest under data (with a warning
@@ -1547,6 +1607,7 @@ async function main(): Promise<void> {
     wirelessRatio: float(args["wireless-ratio"]),
     stableSec: float(args["stable-min"]) * 60,
     knownMoves: loadKnownMoves(DEFAULT_FLEET_DATA),
+    stagingBlocks: loadStagingBlocks(DEFAULT_FLEET_DATA),
     window: args.window,
     ignoreWindow: args["ignore-window"],
     waitForWindow: args["wait-for-window"],
