@@ -32,7 +32,7 @@ pnpm survey:fleet        # run this first on any new machine
 `.env` is git-ignored. Settings left blank or commented out are optional or have defaults:
 
 ```bash
-MIKROTIK_SSH_USER=           # the fleet admin login
+MIKROTIK_SSH_USER=
 MIKROTIK_SSH_PASSWORD=
 FLEET_MGMT_NN=               # the NN where YOUR machine joins the mesh (needed for upgrades)
 MESHDB_API_TOKEN=            # read-only; skip with --no-meshdb
@@ -68,7 +68,7 @@ data you mean to use.
 | Source | Used by | Access |
 |---|---|---|
 | OSPF LSDB | survey, planner | The OSPF API (no login), then `OSPF_LSDB_ROUTERS` over SSH if set. The planner also takes a saved file (`--lsdb FILE`) |
-| The devices | everything | SSH with the fleet login |
+| The devices | everything | SSH |
 | MeshDB | survey (to skip supernodes and POPs), planner (active installs) | `MESHDB_API_TOKEN` |
 | UISP (optional) | planner (counts routerless nodes under their AP's node) | `UISP_*` |
 | RouterOS releases | stager | Each device downloads from MikroTik with RouterOS's own updater (`/system package update`) |
@@ -89,7 +89,7 @@ command line is ever put into a command.
 
 ## SSH host keys
 
-Every tool checks a device's SSH host key **before** it sends the fleet password. The keys are stored in your local filesystem in `data/known-hosts.json`.
+Every tool checks a device's SSH host key **before** it sends any credentials. The keys are stored in your local filesystem in `data/known-hosts.json`.
 
 - **The survey records keys** the first time it reaches a device (trust on first use).
 - **Every other tool requires a recorded key.** If a device has no recorded key, the tool skips it as

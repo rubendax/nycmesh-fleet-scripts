@@ -14,7 +14,7 @@ pnpm survey:fleet --retry data/<stamp>  # re-survey what failed in an interrupte
 - **Which devices:** everything it can find; exits, Supernodes and POPs included (it only reads):
   - every OSPF router in the live LSDB with a 10.69 address;
   - OSPF routers with no 10.69 address (CHRs, core gear on 10.70), at their router ID, but only after their SSH
-    server identifies as RouterOS (`SSH-2.0-ROSSSH`), so the fleet password never goes to a Linux exit or a
+    server identifies as RouterOS (`SSH-2.0-ROSSSH`), so SSH credentials never go to a Linux exit or a
     member's own router. Their NN comes from their identity;
   - every RouterOS device any surveyed device sees as an IP neighbour on a 10.x address that isn't an OSPF
     router's own: bridged radios, 60 GHz links, switches, netPowers, on member LANs and 10.70 subnets alike.

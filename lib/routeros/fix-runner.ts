@@ -413,7 +413,7 @@ async function askAtTerminal(question: string): Promise<string> {
   }
 }
 
-/** The fleet login from .env (or the environment). */
+/** The SSH login from .env (or the environment). */
 export function loginFromEnv(): SshLogin {
   try {
     process.loadEnvFile(".env");

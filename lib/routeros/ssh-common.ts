@@ -172,7 +172,7 @@ export async function listRoot(conn: Connection, timeoutSec: number): Promise<Re
 
 /**
  * The SSH server's identification line (e.g. "SSH-2.0-ROSSSH"), read before any login, so a
- * tool can decline to send the fleet password to something that isn't RouterOS. Never sends
+ * tool can decline to send credentials to something that isn't RouterOS. Never sends
  * credentials: it closes after the first line.
  */
 export function sshBanner(host: string, timeoutSec: number, port = 22): Promise<string> {

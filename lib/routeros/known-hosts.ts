@@ -1,11 +1,11 @@
 /**
  * SSH host keys: which key each device presented when the survey first
- * reached it, so no tool sends the fleet password to something else
+ * reached it, so no tool sends credentials to something else
  * answering at a device's address (or advertising itself in a neighbour
  * table as a device that moved).
  *
  * The check runs during the SSH handshake, before the login, so a device that
- * fails it never sees the password.
+ * fails it never sees the credentials.
  *
  * - The fleet survey (and the LSDB read) "learn": a device with no recorded
  *   key has it recorded (trust on first use). A recorded key that changed is
@@ -131,7 +131,7 @@ export class KnownHosts {
         return null;
       }
       return new HostKeyError(
-        `host key for ${where} changed: recorded ${recorded.fingerprint} (${recorded.type}), now ${fingerprint} (${type}). Not logging in, so the fleet password isn't sent to it. If the device was replaced or reset, confirm that, then accept the new key with: pnpm survey:fleet --nn <its NN> --accept-new-host-key ${keyHost}`,
+        `host key for ${where} changed: recorded ${recorded.fingerprint} (${recorded.type}), now ${fingerprint} (${type}). Not logging in, so no credentials are sent to it. If the device was replaced or reset, confirm that, then accept the new key with: pnpm survey:fleet --nn <its NN> --accept-new-host-key ${keyHost}`,
         "changed",
       );
     }
