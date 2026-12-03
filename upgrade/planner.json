@@ -14,5 +14,7 @@
   "attended": {
     "2282": "hub with backup paths: the outage model rates it low-risk"
   },
-  "exclude": {}
+  "exclude": {
+    "5107": "volunteer's particular setup broke on the last upgrade; upgraded by hand with them, not by these tools"
+  }
 }
