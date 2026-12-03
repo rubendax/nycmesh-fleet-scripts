@@ -861,8 +861,13 @@ function message(error: unknown): string {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch((error) => {
-    console.error(error);
-    process.exit(1);
-  });
+  // Exit when done: a device that hit the per-device deadline can leave a connection open, which
+  // would otherwise keep the process waiting after everything is written (Dec 2026).
+  main().then(
+    () => process.exit(0),
+    (error) => {
+      console.error(error);
+      process.exit(1);
+    },
+  );
 }
