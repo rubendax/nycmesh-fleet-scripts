@@ -120,8 +120,18 @@ export interface NeighborSeen {
   interface: string;
 }
 
+/** A bound DHCP lease a device hands out. */
+export interface LeaseSeen {
+  address: string;
+  macAddress: string;
+  /** What the client sent: RouterOS sends its identity. */
+  hostName: string;
+}
+
 export interface DeviceRecord extends Target {
   ok: boolean;
+  /** Bound DHCP leases it hands out (a DHCP server: node routers, mostly). */
+  leases?: LeaseSeen[];
   error?: string;
   identity?: string;
   model?: string;
@@ -223,6 +233,11 @@ async function surveyDevice(
       interface: n.fields.interface ?? "",
     }));
 
+    // Bound DHCP leases: MikroTiks that take their address by DHCP don't always announce it by
+    // MNDP. A device without a DHCP server prints nothing (or an error): no leases.
+    const leases = await s.run("dhcpLeases", PRINT_TIMEOUT_SEC).catch(() => "");
+    record.leases = looksLikeCommandError(leases) ? [] : parseLeases(leases);
+
     record.ok = true;
 
     if (options.exports) {
@@ -311,6 +326,105 @@ export function neighborTargets(
       },
     ];
   });
+}
+
+/** `/ip dhcp-server lease print terse`: bound leases with an IPv4 address. */
+export function parseLeases(raw: string): LeaseSeen[] {
+  return parseTerse(raw)
+    .filter((l) => (l.fields.status ?? "") === "bound")
+    .map((l) => ({
+      address: (l.fields["active-address"] || l.fields.address || "").trim(),
+      macAddress: (l.fields["active-mac-address"] || l.fields["mac-address"] || "").toUpperCase(),
+      hostName: l.fields["host-name"] ?? "",
+    }))
+    .filter((l) => PRIVATE_10.test(l.address));
+}
+
+/** A MAC's vendor prefix, with the locally-administered bit cleared (virtual APs set it). */
+export function macOui(mac: string): string | null {
+  const bytes = mac.trim().toUpperCase().split(/[:-]/);
+  if (bytes.length !== 6 || bytes.some((b) => !/^[0-9A-F]{2}$/.test(b))) return null;
+  const first = (Number.parseInt(bytes[0], 16) & ~2).toString(16).toUpperCase().padStart(2, "0");
+  return `${first}:${bytes[1]}:${bytes[2]}`;
+}
+
+/** What we know MikroTiks look like on the wire: MACs they announced, and their vendor prefixes. */
+export interface MikrotikMacs {
+  macs: ReadonlySet<string>;
+  /** Vendor prefixes of surveyed devices' interfaces: learned, not a hard-coded list. */
+  ouis: ReadonlySet<string>;
+}
+
+/**
+ * Leases worth surveying: the client looks like ours (host name nycmesh-…, which RouterOS sends
+ * as its identity), its MAC is one a MikroTik announced in some neighbour table, or its MAC has
+ * a MikroTik vendor prefix. Member routers lease from the same servers (some are MikroTiks), so
+ * these are only logged in to if their SSH server is RouterOS (routerOsOnly).
+ */
+export function leaseTargets(
+  device: DeviceRecord,
+  mikrotik: MikrotikMacs,
+  routerAddresses: ReadonlySet<string> = new Set(),
+): Target[] {
+  const via = device.kind === "router" ? device.host : (device.via ?? device.host);
+  return (device.leases ?? []).flatMap((l): Target[] => {
+    if (routerAddresses.has(l.address) || l.address === device.host) return [];
+    const oui = macOui(l.macAddress);
+    const ours =
+      /^nycmesh-/i.test(l.hostName) ||
+      mikrotik.macs.has(l.macAddress) ||
+      (oui !== null && mikrotik.ouis.has(oui));
+    if (!ours) return [];
+    return [
+      {
+        host: l.address,
+        nn: nnFromIdentity(l.hostName) ?? nnFromLanAddress(l.address) ?? device.nn,
+        kind: "neighbor",
+        via,
+        routerOsOnly: true,
+        ...(device.kind === "router" ? {} : { seenFrom: device.host }),
+      },
+    ];
+  });
+}
+
+/** MACs MikroTiks announced in neighbour tables, and surveyed devices' vendor prefixes. */
+export function mikrotikMacsSeen(records: DeviceRecord[]): MikrotikMacs {
+  const macs = new Set<string>();
+  const ouis = new Set<string>();
+  for (const r of records) {
+    for (const n of r.neighbors ?? []) {
+      if (/mikrotik/i.test(n.platform) && n.macAddress) macs.add(n.macAddress.toUpperCase());
+    }
+    if (!r.ok || !r.boardName || /^CHR\b/i.test(r.boardName)) continue; // VMs have the hypervisor's
+    for (const i of r.interfaces ?? []) {
+      const oui = i.macAddress ? macOui(i.macAddress) : null;
+      if (oui) ouis.add(oui);
+    }
+  }
+  return { macs, ouis };
+}
+
+/** Everything the current rules would follow from these records: neighbours and leases. */
+export function discoveredTargets(
+  records: DeviceRecord[],
+  routerAddresses: ReadonlySet<string>,
+): Target[] {
+  const macs = mikrotikMacsSeen(records);
+  const seen = new Set<string>();
+  const out: Target[] = [];
+  for (const r of records) {
+    if (!r.ok) continue;
+    for (const t of [
+      ...neighborTargets(r, routerAddresses),
+      ...leaseTargets(r, macs, routerAddresses),
+    ]) {
+      if (seen.has(t.host)) continue;
+      seen.add(t.host);
+      out.push(t);
+    }
+  }
+  return out;
 }
 
 /** The addresses OSPF routers own: router IDs and the /32 stubs they announce. */
@@ -729,14 +843,9 @@ async function main(): Promise<void> {
     // narrower rules skipped them).
     const unreached = [
       ...routers.filter((r) => !previousHosts.has(r.host)),
-      ...previous
-        .filter((r) => r.ok)
-        .flatMap((r) => neighborTargets(r, routerAddresses))
-        .filter(
-          (t, i, all) =>
-            !previousHosts.has(t.host) && all.findIndex((x) => x.host === t.host) === i,
-        )
-        .filter((t) => !SKIPPED_HOSTS.has(t.host) && allowed(t.nn)),
+      ...discoveredTargets(previous, routerAddresses).filter(
+        (t) => !previousHosts.has(t.host) && !SKIPPED_HOSTS.has(t.host) && allowed(t.nn),
+      ),
     ];
     records.push(...kept);
     for (const r of previous) queued.add(r.host);
@@ -795,7 +904,7 @@ async function main(): Promise<void> {
     process.exit(130);
   });
 
-  await runPool(targets, workers, async (target, enqueue) => {
+  const surveyOne = async (target: Target, enqueue: (t: Target) => void) => {
     const record = await withDeadline(
       surveyDevice(target, login, { exports: options.exports, outDir }),
       DEVICE_DEADLINE_MS,
@@ -826,7 +935,20 @@ async function main(): Promise<void> {
     log(
       `[${done}/${total()}] NN ${record.nn ?? "?"} ${record.host} ${record.kind}: ${line} (${formatDuration(record.durationMs ?? 0)})`,
     );
-  });
+  };
+  await runPool(targets, workers, surveyOne);
+  // DHCP leases: matching them against MikroTik MACs needs every neighbour table, so they're
+  // followed after each pass, until a pass finds nothing new (their neighbours too, above).
+  for (let pass = 1; !options.noNeighbors && pass <= 5; pass++) {
+    const more = discoveredTargets(records, routerAddresses).filter(
+      (t) => !queued.has(t.host) && !SKIPPED_HOSTS.has(t.host) && allowed(t.nn),
+    );
+    if (more.length === 0) break;
+    for (const t of more) queued.add(t.host);
+    added += more.length;
+    log(`Pass ${pass + 1}: ${more.length} more devices found from DHCP leases and neighbours`);
+    await runPool(more, workers, surveyOne);
+  }
   clearInterval(heartbeat);
   log(`── ${status()}`);
 

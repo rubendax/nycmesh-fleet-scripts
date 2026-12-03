@@ -31,6 +31,11 @@ export const READ_ONLY_COMMANDS = {
   packages: "/system package print terse",
   interfaces: "/interface print terse",
   neighbors: "/ip neighbor print terse",
+  /**
+   * DHCP leases a device hands out: how the survey finds MikroTiks that take their management
+   * address by DHCP and don't announce it by MNDP (omni switches, 60 GHz radios; Dec 2026).
+   */
+  dhcpLeases: "/ip dhcp-server lease print terse",
   /** RouterOS 7: passwords and keys are hidden unless show-sensitive is given. */
   exportV7: "/export terse",
   /** RouterOS 6: passwords and keys are shown unless hide-sensitive is given. */

@@ -19,11 +19,16 @@ import {
   type DeviceRecord,
   type NeighborSeen,
   dedupeBySerial,
+  discoveredTargets,
+  leaseTargets,
   loadRunRecords,
+  macOui,
+  mikrotikMacsSeen,
   needsRetry,
   neighborTargets,
   nnFromIdentity,
   ospfRouterAddresses,
+  parseLeases,
 } from "./fleet-survey.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -240,6 +245,116 @@ describe("neighbour targets", () => {
       },
     } as unknown as Lsdb;
     expect([...ospfRouterAddresses(lsdb)].sort()).toEqual(["10.68.5.52", "10.69.5.52"]);
+  });
+});
+
+describe("DHCP lease targets", () => {
+  // As /ip dhcp-server lease print terse shows them (NN3578, 2026-12-02), plus our own devices.
+  const raw = [
+    ' 0 D address=10.99.126.146 mac-address=B0:BE:76:70:EA:91 client-id=1:b0:be:76:70:ea:91 address-lists="" server=localdhcp dhcp-option="" status=bound expires-after=9m19s last-seen=41s active-address=10.99.126.146 active-mac-address=B0:BE:76:70:EA:91 active-client-id=1:b0:be:76:70:ea:91 active-server=localdhcp host-name=TL-WR841N',
+    " 1   address=10.96.57.10 mac-address=48:8F:5A:C3:45:30 server=localdhcp status=bound active-address=10.96.57.10 active-mac-address=48:8F:5A:C3:45:30 host-name=nycmesh-228-omni-switch",
+    " 2   address=10.70.161.43 mac-address=B8:69:F4:4B:20:C0 server=localdhcp status=bound active-address=10.70.161.43 active-mac-address=B8:69:F4:4B:20:C0 host-name=MikroTik",
+    " 3   address=10.96.57.11 mac-address=48:8F:5A:C3:45:31 server=localdhcp status=waiting",
+  ].join("\n");
+
+  it("reads bound leases", () => {
+    expect(parseLeases(raw).map((l) => [l.address, l.hostName])).toEqual([
+      ["10.99.126.146", "TL-WR841N"],
+      ["10.96.57.10", "nycmesh-228-omni-switch"],
+      ["10.70.161.43", "MikroTik"],
+    ]);
+  });
+
+  it("follows leases that look like ours, by host name or a MikroTik's MAC, RouterOS-only", () => {
+    const router: DeviceRecord = {
+      host: "10.69.24.63",
+      nn: 2463,
+      kind: "router",
+      ok: true,
+      leases: parseLeases(raw),
+    };
+    // The 60 GHz radio announced its MAC (but no address) in a neighbour table.
+    const macs = { macs: new Set(["B8:69:F4:4B:20:C0"]), ouis: new Set<string>() };
+    expect(leaseTargets(router, macs)).toEqual([
+      {
+        host: "10.96.57.10",
+        nn: 228,
+        kind: "neighbor",
+        via: "10.69.24.63",
+        routerOsOnly: true,
+      },
+      {
+        host: "10.70.161.43",
+        nn: 2463,
+        kind: "neighbor",
+        via: "10.69.24.63",
+        routerOsOnly: true,
+      },
+    ]);
+    // A member's TP-Link never is.
+    expect(leaseTargets(router, macs).map((t) => t.host)).not.toContain("10.99.126.146");
+  });
+
+  it("also matches MikroTik vendor prefixes learned from surveyed interfaces", () => {
+    const anon: DeviceRecord = {
+      host: "10.69.4.30",
+      nn: 430,
+      kind: "router",
+      ok: true,
+      leases: [{ address: "10.96.107.184", macAddress: "48:A9:8A:E1:A9:20", hostName: "" }],
+    };
+    const omni: DeviceRecord = {
+      host: "10.69.0.2",
+      nn: 2,
+      kind: "router",
+      ok: true,
+      boardName: "OmniTIK 5 PoE ac",
+      // A virtual AP's locally-administered MAC counts for its vendor prefix too.
+      interfaces: [
+        {
+          name: "wlan2",
+          type: "wlan",
+          disabled: false,
+          running: true,
+          macAddress: "4A:A9:8A:00:00:01",
+        },
+      ],
+    };
+    const mikrotik = mikrotikMacsSeen([omni]);
+    expect(mikrotik.ouis.has("48:A9:8A")).toBe(true);
+    expect(leaseTargets(anon, mikrotik).map((t) => t.host)).toEqual(["10.96.107.184"]);
+    expect(macOui("4a:a9:8a:e1:a9:20")).toBe("48:A9:8A");
+    expect(macOui("nonsense")).toBeNull();
+  });
+
+  it("matches leases against MACs from any device's neighbour table", () => {
+    const radio: DeviceRecord = {
+      host: "10.70.188.83",
+      nn: 1932,
+      kind: "neighbor",
+      via: "10.69.19.32",
+      ok: true,
+      neighbors: [
+        {
+          address: "",
+          macAddress: "b8:69:f4:4b:20:c0",
+          identity: "nycmesh-2463-lhg60-1932",
+          platform: "MikroTik",
+          board: "RBLHGG-60ad",
+          version: "6.49.18",
+          interface: "wlan60-station-1",
+        },
+      ],
+    };
+    const router: DeviceRecord = {
+      host: "10.69.24.63",
+      nn: 2463,
+      kind: "router",
+      ok: true,
+      leases: parseLeases(raw),
+    };
+    const hosts = discoveredTargets([radio, router], new Set()).map((t) => t.host);
+    expect(hosts).toEqual(["10.96.57.10", "10.70.161.43"]);
   });
 });
 
