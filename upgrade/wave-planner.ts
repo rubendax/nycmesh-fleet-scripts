@@ -3,8 +3,8 @@
  * order, and which ones are safe to reboot at the same time.
  *
  * The first step of the runbook in upgrade/README.md. It's
- * read-only: it reads the fleet survey's inventory, the live OSPF LSDB, MeshDB
- * active installs and (optionally) UISP, and connects to no device.
+ * read-only: it reads the fleet survey's inventory and RouterOS exports, the live
+ * OSPF LSDB, MeshDB active installs and (optionally) UISP, and connects to no device.
  *
  * Model:
  * - Each device is anchored to an OSPF router: a router to itself, a neighbour
@@ -13,7 +13,17 @@
  *   overestimate.
  * - A device's outage = the routers that lose every path to an exit while its
  *   anchor is down (the anchor included), and the nodes and installs behind them.
- *   Its own NN always counts, even when the NN has another router.
+ *   Its own NN always counts, even when the NN has another router. The anchor's
+ *   transit networks go down with it.
+ * - Layer 2 (lib/link-model.ts): an OSPF adjacency between two other nodes can
+ *   physically run through the device (an unisolated mesh/wds bridge, two stations
+ *   on its AP, a VLAN it relays). Those adjacencies go down with it. The worst case
+ *   also takes down the ones the data can't rule out (no fleet export of a router,
+ *   or two radios that could meet in its switch). Everything that decides safety
+ *   (attended, order, waves, installs per wave) uses the worst case.
+ * - PoE: a router's reboot is assumed to cut power to the radios behind it, so
+ *   adjacencies riding on them go down too: the MikroTiks the survey saw bridged
+ *   behind it, and UISP's radios at its node (any router there may power them).
  * - Ordering: e goes before d when e's anchor is in d's outage. Downstream before
  *   upstream: if d fails, nothing still waiting is stranded behind it. A
  *   neighbour goes before the router it's anchored to.
@@ -27,6 +37,9 @@
  * - Attended and excluded NNs come from planner.json, each with a reason;
  *   --canary-nn adds a reachable device for one plan; the runner's NN from
  *   FLEET_MGMT_NN. See planner-config.ts.
+ * - Evidence for the layer-2 model: the fleet survey's RouterOS exports (the
+ *   newest per device under the data dir) and, optionally, UISP's stations and
+ *   radio links. --no-link-model plans on the LSDB alone.
  *
  * Usage (from the repo root, with .env present):
  *   pnpm plan:fleet-upgrade                           # newest inventory in data/
@@ -41,14 +54,24 @@ import { parseArgs } from "node:util";
 
 import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
 import { formatStamp, writeFileAtomic } from "../lib/files.ts";
+import { loadFleetConfigs } from "../lib/fleet-configs.ts";
 import { warnIfStale } from "../lib/freshness.ts";
 import { type InventoryDevice, loadInventory } from "../lib/inventory.ts";
+import {
+  type LinkModelSummary,
+  buildLinkModel,
+  hostKey,
+  nnFromDeviceName,
+  routerKey,
+  uispKey,
+} from "../lib/link-model.ts";
 import { fetchLiveLsdb } from "../lib/lsdb.ts";
 import {
   DEFAULT_OSPF_API_PREFIX,
   type Lsdb,
   type OspfTopology,
   attachStationNodes,
+  attributeUnnumberedRouters,
   buildTopology,
   computeExitTree,
 } from "../lib/ospf.ts";
@@ -145,6 +168,11 @@ export interface PlanInput {
   activeByNn: Map<number, number>;
   /** Nodes without a router, keyed by NN, with the NN of the AP their station hangs off. */
   stationParents?: Map<number, number>;
+  /**
+   * Device keys (lib/link-model.ts) of radios at each NN that the inventory doesn't list
+   * (UISP's): a router's reboot is assumed to cut their PoE.
+   */
+  nodeRadios?: Map<number, string[]>;
   options: PlanOptions;
 }
 
@@ -170,8 +198,15 @@ export interface PlannedDevice {
   /** NNs that lose their way out while this device reboots (its own included). */
   outageNns: number[];
   outageInstalls: number;
+  /**
+   * Worst case: also counting adjacencies that may run through its equipment (layer 2, see
+   * the header). Absent in plans from before the layer-2 model: then the same as above.
+   */
+  outageNnsWorstCase?: number[];
+  outageInstallsWorstCase?: number;
   /** Routers the runner can't reach while this device reboots, beyond those cut off from the exits. */
   cutsOffManagement: number;
+  cutsOffManagementWorstCase?: number;
   /** Hosts that have to be upgraded before this one. */
   after: string[];
   night: number | null;
@@ -184,6 +219,7 @@ export interface Wave {
   night: number;
   phase: "canary" | "automatic" | "attended";
   hosts: string[];
+  /** Summed over its devices, worst case. */
   installsAtRisk: number;
 }
 
@@ -192,6 +228,11 @@ export interface UpgradePlan {
   inventory: string;
   lsdbUpdated: string;
   installsSource: string;
+  /** The layer-2 model the outages rest on; null when planned on the LSDB alone. */
+  linkModel?: {
+    note: string;
+    summary: LinkModelSummary | null;
+  };
   options: PlanOptions;
   counts: Record<Phase, number>;
   waves: Wave[];
@@ -201,42 +242,60 @@ export interface UpgradePlan {
 
 // ── Reachability ──────────────────────────────────────────────────────────
 
+/** What's down while a device reboots. */
+export interface RebootOutage {
+  /** Routers whose OSPF vertex goes down; transit networks they host go with them. */
+  routers: ReadonlySet<string>;
+  /** Device keys (lib/link-model.ts): adjacencies riding on any of them go down too. */
+  devices?: ReadonlySet<string>;
+}
+
 /**
- * Router-level reachability: given routers that are down, which routers still
- * have a path to `targets` (default: the exits). With `direction: "from"`,
- * which routers the targets can still reach instead. (createOutageCheck in
- * ospf.ts does the "to the exits" case per NN.)
+ * Router-level reachability: with `outage` down, which routers still have a path
+ * to `targets` (default: the exits). With `direction: "from"`, which routers the
+ * targets can still reach instead. An adjacency goes down with a device it rides
+ * on (OspfEdge.carriers; with `worstCase`, maybeCarriers too), and a transit
+ * network with the router that hosts it (createDeviceOutageCheck in ospf.ts does
+ * the same "to the exits" for one device).
  */
 export function createRouterReachability(
   topology: OspfTopology,
   targets?: string[],
   direction: "to" | "from" = "to",
-): (down: ReadonlySet<string>) => Set<string> {
-  const adjacency = new Map<string, string[]>();
+  { worstCase = false }: { worstCase?: boolean } = {},
+): (outage: RebootOutage) => Set<string> {
+  const adjacency = new Map<string, { next: string; carriers: string[] }[]>();
   for (const [source, list] of topology.edges) {
-    for (const { target } of list) {
+    for (const edge of list) {
       // Walking "to": from the targets backwards along each edge.
-      const [from, to] = direction === "to" ? [target, source] : [source, target];
+      const [from, to] = direction === "to" ? [edge.target, source] : [source, edge.target];
+      const carriers = [...(edge.carriers ?? []), ...(worstCase ? (edge.maybeCarriers ?? []) : [])];
       const entries = adjacency.get(from) ?? [];
-      entries.push(to);
+      entries.push({ next: to, carriers });
       adjacency.set(from, entries);
     }
   }
   const starts =
     targets ?? [...topology.routers.values()].filter((r) => r.isExit).map((r) => r.routerId);
 
-  return (down) => {
+  return ({ routers: downRouters, devices = new Set() }) => {
+    const isDown = (vertex: string) => {
+      if (downRouters.has(vertex)) return true;
+      const host = topology.networkHost.get(vertex);
+      return host !== undefined && downRouters.has(host);
+    };
     const seen = new Set<string>();
     const stack: string[] = [];
     for (const start of starts) {
-      if (down.has(start) || seen.has(start)) continue;
+      if (isDown(start) || seen.has(start)) continue;
       seen.add(start);
       stack.push(start);
     }
     while (stack.length > 0) {
       const vertex = stack.pop() as string;
-      for (const next of adjacency.get(vertex) ?? []) {
-        if (seen.has(next) || down.has(next)) continue;
+      for (const { next, carriers } of adjacency.get(vertex) ?? []) {
+        if (seen.has(next) || isDown(next)) continue;
+        if (devices.size > 0 && carriers.some((key) => devices.has(key))) continue;
         seen.add(next);
         stack.push(next);
       }
@@ -251,8 +310,11 @@ export function createRouterReachability(
 
 interface Work {
   device: PlannedDevice;
-  /** Routers cut off (anchor included). */
+  /** What goes down while it reboots: its anchor router and its device keys. */
+  failure: { routers: Set<string>; devices: Set<string> };
+  /** Routers cut off, worst case (anchor included). */
   outageRouters: Set<string>;
+  /** NNs cut off, worst case. */
   outageNnSet: Set<number>;
   before: Set<Work>;
   /** Devices that have to wait for this one. */
@@ -276,6 +338,7 @@ export function planUpgrade(
   const note = (nn: number, fallback: string) => options.nnNotes?.[String(nn)] ?? fallback;
 
   const toExit = createRouterReachability(topology);
+  const toExitWorst = createRouterReachability(topology, undefined, "to", { worstCase: true });
   const mgmtNns = new Set(options.mgmtNns);
   const mgmtRouters = [...topology.routers.values()]
     .filter((r) => r.nn !== null && mgmtNns.has(r.nn))
@@ -285,24 +348,47 @@ export function planUpgrade(
       `runner NN ${options.mgmtNns.join(",")} (FLEET_MGMT_NN / --mgmt-nn): no such router in the LSDB; ignored`,
     );
   }
-  const toMgmt = mgmtRouters.length ? createRouterReachability(topology, mgmtRouters, "to") : null;
-  const fromMgmt = mgmtRouters.length
-    ? createRouterReachability(topology, mgmtRouters, "from")
-    : null;
+  const mgmtReach = (worstCase: boolean) =>
+    mgmtRouters.length
+      ? {
+          to: createRouterReachability(topology, mgmtRouters, "to", { worstCase }),
+          from: createRouterReachability(topology, mgmtRouters, "from", { worstCase }),
+        }
+      : null;
+  const mgmt = { verified: mgmtReach(false), worst: mgmtReach(true) };
   /** Routers the runner can manage: both directions between it and them work. */
-  const manageable = (down: ReadonlySet<string>) => {
-    if (!toMgmt || !fromMgmt) return null;
-    const there = toMgmt(down);
-    const back = fromMgmt(down);
+  const manageable = (outage: RebootOutage, worstCase = false) => {
+    const reach = worstCase ? mgmt.worst : mgmt.verified;
+    if (!reach) return null;
+    const there = reach.to(outage);
+    const back = reach.from(outage);
     return new Set([...there].filter((id) => back.has(id)));
   };
-  const connected = toExit(new Set());
-  const managedNow = manageable(new Set());
+  const nothingDown: RebootOutage = { routers: new Set() };
+  const connected = toExit(nothingDown);
+  const managedNow = manageable(nothingDown);
   const routerByIp = new Map<string, string>();
   for (const router of topology.routers.values()) {
     routerByIp.set(router.routerId, router.routerId);
     if (router.mgmtIp) routerByIp.set(router.mgmtIp, router.routerId);
   }
+  // What a router's reboot powers down with it (PoE): the radios the survey saw bridged behind
+  // it, and the node's other radios. Not for 10.70.x routers placed at a node (VMs, VPN servers).
+  const poweredBy = new Map<string, string[]>();
+  for (const device of input.devices) {
+    if (device.kind !== "neighbor" || !device.via) continue;
+    const router = routerByIp.get(device.via);
+    if (!router) continue;
+    poweredBy.set(router, [...(poweredBy.get(router) ?? []), hostKey(device.host)]);
+  }
+  const routerDevices = (routerId: string) => {
+    const router = topology.routers.get(routerId);
+    const radios =
+      router && router.nn !== null && !router.nnInferred
+        ? (input.nodeRadios?.get(router.nn) ?? [])
+        : [];
+    return [routerKey(routerId), ...(poweredBy.get(routerId) ?? []), ...radios];
+  };
   const nnsOf = (routers: Iterable<string>) => {
     const nns = new Set<number>();
     for (const id of routers) {
@@ -331,16 +417,16 @@ export function planUpgrade(
   };
 
   /**
-   * While `down` is down: the routers that lose their way out or that the runner
+   * While `outage` is down: the routers that lose their way out or that the runner
    * can't reach (the down routers included), the NNs that lose their way out
    * (members' outage), and how many routers only the runner loses.
    */
-  const outageOf = (down: Set<string>) => {
-    const still = toExit(down);
-    const routers = new Set<string>(down);
+  const outageOf = (outage: RebootOutage, worstCase = false) => {
+    const still = (worstCase ? toExitWorst : toExit)(outage);
+    const routers = new Set<string>(outage.routers);
     for (const id of connected) if (!still.has(id)) routers.add(id);
     let mgmtOnly = 0;
-    const managedStill = managedNow ? manageable(down) : null;
+    const managedStill = managedNow ? manageable(outage, worstCase) : null;
     if (managedNow && managedStill) {
       for (const id of managedNow) {
         if (!managedStill.has(id) && !routers.has(id)) {
@@ -406,18 +492,34 @@ export function planUpgrade(
     const anchor = anchorIp ? (routerByIp.get(anchorIp) ?? null) : null;
     item.anchorRouter = anchor;
     if (anchor) {
-      const outage = outageOf(new Set([anchor]));
-      if (device.nn !== null) outage.nns.add(device.nn);
+      // The anchor router (a neighbour is modelled as its router going down), and the
+      // equipment layer-2 links can ride on: the router, the radios it powers, and the
+      // device's own export.
+      const failure = {
+        routers: new Set([anchor]),
+        devices: new Set([...routerDevices(anchor), hostKey(device.host)]),
+      };
       const anchorNn = topology.routers.get(anchor)?.nn;
-      if (anchorNn != null) outage.nns.add(anchorNn);
-      withStations(outage.nns);
+      const placed = (worstCase: boolean) => {
+        const outage = outageOf(failure, worstCase);
+        if (device.nn !== null) outage.nns.add(device.nn);
+        if (anchorNn != null) outage.nns.add(anchorNn);
+        withStations(outage.nns);
+        return outage;
+      };
+      const outage = placed(false);
+      const worst = placed(true);
       item.outageNns = [...outage.nns].sort((a, b) => a - b);
       item.outageInstalls = installsIn(outage.nns);
       item.cutsOffManagement = outage.mgmtOnly;
+      item.outageNnsWorstCase = [...worst.nns].sort((a, b) => a - b);
+      item.outageInstallsWorstCase = installsIn(worst.nns);
+      item.cutsOffManagementWorstCase = worst.mgmtOnly;
       work.push({
         device: item,
-        outageRouters: outage.routers,
-        outageNnSet: outage.nns,
+        failure,
+        outageRouters: worst.routers,
+        outageNnSet: worst.nns,
         before: new Set(),
         dependents: new Set(),
         height: 0,
@@ -442,12 +544,18 @@ export function planUpgrade(
     } else if (device.nn !== null && (exitNns.has(device.nn) || coreNns.has(device.nn))) {
       item.phase = "attended";
       item.reason = `core node (${exitNns.has(device.nn) ? "exit" : "Supernode/POP"}): always attended${item.outageInstalls ? `; ${item.outageInstalls} installs cut off while it reboots` : ""}`;
-    } else if (item.cutsOffManagement > 0) {
+    } else if ((item.cutsOffManagementWorstCase ?? 0) > 0) {
       item.phase = "attended";
-      item.reason = `on the management host's path: the runner loses ${item.cutsOffManagement} more routers while it reboots`;
-    } else if (item.outageInstalls > options.attendedAbove) {
+      item.reason =
+        item.cutsOffManagement > 0
+          ? `on the management host's path: the runner loses ${item.cutsOffManagement} more routers while it reboots`
+          : `may be on the management host's path: the runner could lose ${item.cutsOffManagementWorstCase} more routers while it reboots (links that may run through its equipment)`;
+    } else if ((item.outageInstallsWorstCase ?? 0) > options.attendedAbove) {
       item.phase = "attended";
-      item.reason = `${item.outageInstalls} installs cut off while it reboots`;
+      item.reason =
+        item.outageInstallsWorstCase === item.outageInstalls
+          ? `${item.outageInstalls} installs cut off while it reboots`
+          : `${item.outageInstalls} installs cut off while it reboots, up to ${item.outageInstallsWorstCase} counting links that may run through its equipment`;
     } else if (device.nn !== null && attendedNns.has(device.nn)) {
       item.phase = "attended";
       item.reason = `named attended: ${note(device.nn, "--attended-nn")}`;
@@ -588,6 +696,8 @@ export function planUpgrade(
     }
   };
 
+  const atRisk = (w: Work) => w.device.outageInstallsWorstCase ?? w.device.outageInstalls;
+
   const pushWave = (phase: Wave["phase"], members: Work[], perNight: number) => {
     if (wavesTonight >= perNight) startNight();
     wavesTonight += 1;
@@ -596,7 +706,7 @@ export function planUpgrade(
     for (const w of members) {
       w.device.night = night;
       w.device.wave = index;
-      installsAtRisk += w.device.outageInstalls;
+      installsAtRisk += atRisk(w);
       done.add(w);
     }
     waves.push({ index, night, phase, hosts: members.map((w) => w.device.host), installsAtRisk });
@@ -646,9 +756,9 @@ export function planUpgrade(
       // Shared waves: long chains first, so upstream devices are unblocked sooner.
       ready.sort(
         (a, b) =>
-          (solo ? a.device.outageInstalls - b.device.outageInstalls : 0) ||
+          (solo ? atRisk(a) - atRisk(b) : 0) ||
           b.height - a.height ||
-          a.device.outageInstalls - b.device.outageInstalls ||
+          atRisk(a) - atRisk(b) ||
           (a.device.nn ?? 0) - (b.device.nn ?? 0) ||
           a.device.host.localeCompare(b.device.host),
       );
@@ -656,24 +766,29 @@ export function planUpgrade(
       const members: Work[] = [];
       const takenRouters = new Set<string>();
       const takenNns = new Set<number>();
-      const downAnchors = new Set<string>();
+      const down = { routers: new Set<string>(), devices: new Set<string>() };
       let installs = 0;
       for (const w of ready) {
         if (members.length >= (solo ? 1 : options.maxWaveSize)) break;
-        if (members.length > 0 && installs + w.device.outageInstalls > options.maxInstallsPerWave)
-          continue;
+        if (members.length > 0 && installs + atRisk(w) > options.maxInstallsPerWave) continue;
         if ([...w.outageRouters].some((r) => takenRouters.has(r))) continue;
         if ([...w.outageNnSet].some((nn) => takenNns.has(nn))) continue;
         if (members.length > 0) {
           // Two devices that back each other up: together they'd cut off more than each alone.
-          const anchors = new Set(downAnchors).add(w.device.anchorRouter as string);
-          const joint = outageOf(anchors);
+          const joint = outageOf(
+            {
+              routers: new Set([...down.routers, ...w.failure.routers]),
+              devices: new Set([...down.devices, ...w.failure.devices]),
+            },
+            true,
+          );
           const expected = new Set([...takenRouters, ...w.outageRouters]);
           if ([...joint.routers].some((r) => !expected.has(r))) continue;
         }
         members.push(w);
-        installs += w.device.outageInstalls;
-        downAnchors.add(w.device.anchorRouter as string);
+        installs += atRisk(w);
+        for (const r of w.failure.routers) down.routers.add(r);
+        for (const key of w.failure.devices) down.devices.add(key);
         for (const r of w.outageRouters) takenRouters.add(r);
         for (const nn of w.outageNnSet) takenNns.add(nn);
       }
@@ -716,11 +831,25 @@ const CSV_COLUMNS: [string, (d: PlannedDevice) => unknown][] = [
   ["architecture", (d) => d.architecture],
   ["ros_version", (d) => d.rosVersion],
   ["outage_installs", (d) => d.outageInstalls],
+  ["outage_installs_worst_case", (d) => d.outageInstallsWorstCase ?? d.outageInstalls],
   ["outage_nns", (d) => d.outageNns.join(" ")],
+  ["outage_nns_worst_case_extra", (d) => worstCaseExtra(d).join(" ")],
   ["cuts_off_management", (d) => d.cutsOffManagement || ""],
+  ["cuts_off_management_worst_case", (d) => d.cutsOffManagementWorstCase || ""],
   ["after", (d) => d.after.join(" ")],
   ["reason", (d) => d.reason],
 ];
+
+/** NNs only the worst case cuts off. */
+function worstCaseExtra(d: PlannedDevice): number[] {
+  return (d.outageNnsWorstCase ?? []).filter((nn) => !d.outageNns.includes(nn));
+}
+
+/** "6", or "6 (up to 9)" when the worst case is bigger. */
+export function installsLabel(d: PlannedDevice): string {
+  const worst = d.outageInstallsWorstCase ?? d.outageInstalls;
+  return worst > d.outageInstalls ? `${d.outageInstalls} (up to ${worst})` : `${d.outageInstalls}`;
+}
 
 export function toCsv(devices: PlannedDevice[]): string {
   const cell = (value: unknown) => {
@@ -748,7 +877,7 @@ function sortForReport(devices: PlannedDevice[]): PlannedDevice[] {
 export function toMarkdown(plan: UpgradePlan): string {
   const byHost = new Map(plan.devices.map((d) => [d.host, d]));
   const label = (d: PlannedDevice) =>
-    `${d.nn ?? "?"} | ${d.host} | ${d.identity} | ${d.boardName} | ${d.rosVersion} | ${d.outageInstalls}`;
+    `${d.nn ?? "?"} | ${d.host} | ${d.identity} | ${d.boardName} | ${d.rosVersion} | ${installsLabel(d)}`;
   const lines: string[] = [
     `# Upgrade plan ${plan.generatedAt}`,
     "",
@@ -756,6 +885,7 @@ export function toMarkdown(plan: UpgradePlan): string {
     "",
     `- Inventory: ${plan.inventory}`,
     `- LSDB: ${plan.lsdbUpdated}; installs: ${plan.installsSource}`,
+    `- Layer 2: ${plan.linkModel?.note ?? "(not recorded)"}. Installs at risk show the worst case as "(up to N)"; attended, order and waves use it`,
     `- Runner at NN ${plan.options.mgmtNns.join(", ") || "(none: --mgmt-nn none, so devices on the runner's path aren't flagged)"}`,
     `- Named NNs from: ${plan.options.plannerConfig ?? "(not recorded)"}`,
     `- Versions: v6 below ${plan.options.versions.v6.fixed} → ${plan.options.versions.v6.target}; vulnerable v7 → ${plan.options.versions.v7.target} (fixed at ${describeV7Fixed(plan.options.versions)}). Covers: ${plan.options.versions.advisories.join("; ")}`,
@@ -778,7 +908,7 @@ export function toMarkdown(plan: UpgradePlan): string {
       "|---|---|---|---|---:|---|",
       ...sortForReport(canaries).map(
         (d) =>
-          `| ${d.nn ?? "?"} | ${d.host} | ${d.boardName} | ${d.architecture} | ${d.outageInstalls} | ${d.reason} |`,
+          `| ${d.nn ?? "?"} | ${d.host} | ${d.boardName} | ${d.architecture} | ${installsLabel(d)} | ${d.reason} |`,
       ),
       "",
     );
@@ -863,7 +993,11 @@ Read-only: plans which devices to upgrade and in what order. Connects to no devi
   --lsdb FILE               saved LSDB JSON instead of fetching it live
   --ospf-api-prefix URL     OSPF API base (default OSPF_API_PREFIX, else the public LSDB API)
   --no-meshdb               don't fetch installs (every node then counts as 1 install)
-  --no-uisp                 don't attach routerless nodes to their AP's node
+  --no-uisp                 don't use UISP (routerless nodes under their AP's node, and its
+                            stations and radio links in the layer-2 model)
+  --fleet-exports DIR       RouterOS exports for the layer-2 model: the newest per device under DIR
+                            (default: the data dir)
+  --no-link-model           plan on the LSDB alone: every adjacency is taken as a direct link
   --uisp-verify-tls         verify UISP's TLS certificate
   --versions FILE           fixed versions and v6/v7 targets (default FLEET_UPGRADE_VERSIONS, else
                             versions.json next to this script)
@@ -892,6 +1026,8 @@ async function main(): Promise<void> {
       "ospf-api-prefix": { type: "string" },
       "no-meshdb": { type: "boolean", default: false },
       "no-uisp": { type: "boolean", default: false },
+      "fleet-exports": { type: "string" },
+      "no-link-model": { type: "boolean", default: false },
       "uisp-verify-tls": { type: "boolean", default: false },
       versions: { type: "string" },
       "max-wave-size": { type: "string" },
@@ -978,10 +1114,20 @@ async function main(): Promise<void> {
     console.log(`OSPF LSDB from ${live.source}`);
   }
   const topology = buildTopology(lsdb);
-  console.log(`LSDB: ${topology.routers.size} routers`);
+  // 10.70.x routers (POP edge routers, VPN servers, supernode VMs) count at their node.
+  const placed = attributeUnnumberedRouters(topology);
+  console.log(
+    `LSDB: ${topology.routers.size} routers (${placed.length} without a 10.69 address placed at a node)`,
+  );
 
   const activeByNn = new Map<number, number>();
   const stationParents = new Map<number, number>();
+  const uispEvidence: {
+    devices: { id: string; name: string; status: string; apId: string | null }[];
+    links: { fromId: string; toId: string; wireless: boolean }[];
+    nnByUispId: Map<string, { nn: number | null }>;
+    note: string;
+  } = { devices: [], links: [], nnByUispId: new Map(), note: "no UISP" };
   let installsSource = "none (--no-meshdb): every node counts as 1 install";
   if (args["no-meshdb"]) {
     for (const router of topology.routers.values())
@@ -1012,10 +1158,13 @@ async function main(): Promise<void> {
     const uispToken = process.env.UISP_NMS_API_TOKEN || process.env.UISP_API_TOKEN;
     if (!args["no-uisp"] && uispBaseUrl && uispToken) {
       try {
-        const { getUispDevices, isMikrotikDevice } = await import("../lib/uisp.ts");
-        const uisp = (
-          await getUispDevices(uispBaseUrl, uispToken, { verifyTls: args["uisp-verify-tls"] })
-        ).filter((device) => !isMikrotikDevice(device));
+        const { getUispDataLinks, getUispDevices, isMikrotikDevice } = await import(
+          "../lib/uisp.ts"
+        );
+        const verifyTls = args["uisp-verify-tls"];
+        const uisp = (await getUispDevices(uispBaseUrl, uispToken, { verifyTls })).filter(
+          (device) => !isMikrotikDevice(device),
+        );
         const nnByUispId = new Map<string, { nn: number | null }>();
         for (const device of meshDevices) {
           if (device.uisp_id)
@@ -1027,6 +1176,17 @@ async function main(): Promise<void> {
           if (apNn !== undefined) stationParents.set(nn, apNn);
         }
         installsSource += `; ${stationParents.size} routerless nodes counted under their AP's node (UISP)`;
+        uispEvidence.devices = uisp;
+        uispEvidence.nnByUispId = nnByUispId;
+        try {
+          uispEvidence.links = await getUispDataLinks(uispBaseUrl, uispToken, { verifyTls });
+          uispEvidence.note = `UISP: ${uisp.length} stations/APs, ${uispEvidence.links.length} data links`;
+        } catch (error) {
+          uispEvidence.note = `UISP: ${uisp.length} stations/APs; data links FAILED`;
+          console.warn(
+            `WARNING: UISP data links failed; the layer-2 model can't confirm direct radio links: ${(error as Error).message}`,
+          );
+        }
       } catch (error) {
         console.warn(
           `WARNING: UISP lookup failed; routerless nodes won't count: ${(error as Error).message}`,
@@ -1035,13 +1195,63 @@ async function main(): Promise<void> {
     }
   }
 
-  const core = planUpgrade({ devices, topology, activeByNn, stationParents, options });
+  // ── Layer 2: adjacencies that run through a third node's equipment ─────
+  let linkModel: UpgradePlan["linkModel"];
+  if (args["no-link-model"]) {
+    linkModel = {
+      note: "off (--no-link-model): every adjacency taken as a direct link",
+      summary: null,
+    };
+  } else {
+    const exportsDir = path.resolve(args["fleet-exports"] ?? DEFAULT_FLEET_DATA);
+    const fleet = loadFleetConfigs(exportsDir);
+    const model = buildLinkModel({
+      topology,
+      lsdb,
+      fleet,
+      uispDevices: uispEvidence.devices,
+      nnByUispId: uispEvidence.nnByUispId,
+      uispLinks: uispEvidence.links,
+    });
+    const s = model.summary;
+    const fleetNote = fleet
+      ? `${fleet.devices.length} RouterOS exports (${model.routerByHost.size} of ${topology.routers.size} OSPF routers) from ${fleet.oldestStamp} to ${fleet.newestStamp} under ${exportsDir}`
+      : `no RouterOS exports under ${exportsDir}: links around every router count in the worst case only`;
+    linkModel = {
+      note: `${fleetNote}; ${uispEvidence.note}. ${s.throughThirdNode} adjacencies run through a third node, ${s.maybeThroughThirdNode} may`,
+      summary: s,
+    };
+    console.log(`Layer-2 model: ${linkModel.note}`);
+    if (s.unisolatedBridges.length > 0) {
+      console.log(
+        `  ${s.unisolatedBridges.length} OSPF bridges without port isolation: ${s.unisolatedBridges.map((b) => `NN ${b.nn} ${b.bridge}`).join(", ")}`,
+      );
+    }
+  }
+
+  // UISP's radios by node, for PoE (see the header): the NN in the name, else MeshDB's.
+  const nodeRadios = new Map<number, string[]>();
+  for (const device of uispEvidence.devices) {
+    const nn = nnFromDeviceName(device.name) ?? uispEvidence.nnByUispId.get(device.id)?.nn ?? null;
+    if (nn === null) continue;
+    nodeRadios.set(nn, [...(nodeRadios.get(nn) ?? []), uispKey(device.id)]);
+  }
+
+  const core = planUpgrade({
+    devices,
+    topology,
+    activeByNn,
+    stationParents,
+    nodeRadios,
+    options,
+  });
   const now = new Date();
   const plan: UpgradePlan = {
     generatedAt: now.toISOString(),
     inventory: inventoryPath,
     lsdbUpdated: lsdb.updated ? new Date(lsdb.updated * 1000).toISOString() : "unknown",
     installsSource,
+    linkModel,
     ...core,
   };
 

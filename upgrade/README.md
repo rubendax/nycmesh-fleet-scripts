@@ -135,7 +135,7 @@ already upgraded are skipped.
 
 Attended devices are the ones where a stuck reboot hurts most:
 
-- hubs whose outage would cut off more than `--attended-above` installs;
+- hubs whose outage would cut off more than `--attended-above` installs (worst case: see "Layer 2" below);
 - devices on your own path to the fleet;
 - the NNs listed in `planner.json`.
 
@@ -166,14 +166,33 @@ Each prompt shows the device, why it's attended, who loses internet, and what pr
 | Bigger waves, fewer of them | `pnpm plan:fleet-upgrade --max-wave-size 75 --waves-per-night 12` |
 | No MeshDB or UISP (every node counts as 1 install) | `pnpm plan:fleet-upgrade --no-meshdb --no-uisp` |
 | Offline, from a saved LSDB | `pnpm plan:fleet-upgrade --lsdb FILE --no-meshdb --no-uisp` |
+| Layer-2 evidence from other exports | `pnpm plan:fleet-upgrade --fleet-exports DIR` |
+| On the LSDB alone (no layer-2 model) | `pnpm plan:fleet-upgrade --no-link-model` |
 
 How it plans:
 
-- **Inputs:** the survey, the live OSPF LSDB, active installs from MeshDB, and UISP (to count routerless nodes
-  under their AP's node).
+- **Inputs:** the survey (its inventory and RouterOS exports), the live OSPF LSDB, active installs from MeshDB,
+  and UISP (to count routerless nodes under their AP's node, and for its stations and radio links).
 - **Outage model:** a device's outage is the nodes that lose every route to an exit while it reboots, plus any
   routers your machine can no longer reach. A bridged radio is modelled as its router going down, which is a
-  safe overestimate.
+  safe overestimate. Broadcast segments the router hosts go down with it. 10.70.x routers (POP edge routers,
+  VPN servers, supernode VMs) count at the node they're cabled into.
+- **Layer 2:** the LSDB says which routers are OSPF neighbours, not how they're cabled. Mesh and WDS bridges are
+  port-isolated and MikroTik APs don't forward between stations, so two routers hanging off a third node's
+  bridge are normally adjacent to it, not to each other. Where that breaks down, an A–B adjacency physically
+  runs through the third node's equipment and fails when that equipment reboots. Trusting it would make the
+  installs behind it look as if they could reroute. The planner marks these adjacencies
+  ([`lib/link-model.ts`](../lib/link-model.ts)), from the newest export of each device under the data dir
+  and UISP:
+  - **runs through** the device, when its mesh/wds bridge has OSPF and no port isolation, both ends are
+    stations of its AP (and the AP doesn't isolate them), or it relays a dedicated link's VLAN at layer 2
+    (a switch, say);
+  - **may run through** it (worst case), when a router neighbouring both ends has no export, or both ends
+    reach its node over different radios and could meet in its switch.
+
+  Both go down with the device. The worst case decides everything about safety: attended, order, waves, and
+  installs per wave. The plan shows it as "N (up to M)" when it's bigger. Exports are only as fresh as the last
+  survey, and the plan notes how many routers have one. Re-survey after re-cabling a hub.
 - **Order:** downstream before upstream, and radios before their router.
 - **Waves:** devices share a wave only if their outages don't overlap and neither is the other's backup. Waves
   are capped by device count and by installs at risk.

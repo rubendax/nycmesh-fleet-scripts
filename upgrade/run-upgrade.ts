@@ -1308,9 +1308,21 @@ export function waveQuestion(
           : ""
       }`,
     );
+    const worst = planned.outageNnsWorstCase ?? [];
+    const extra = worst.filter((nn) => !(planned.outageNns ?? []).includes(nn));
+    if (extra.length) {
+      const worstInstalls = planned.outageInstallsWorstCase ?? installs;
+      lines.push(
+        `    worst case: ${worstInstalls} installs, also NNs ${extra.slice(0, 12).join(", ")}${extra.length > 12 ? ` (+${extra.length - 12} more)` : ""} (links that may run through its equipment)`,
+      );
+    }
     if ((planned.cutsOffManagement ?? 0) > 0) {
       lines.push(
         `    the runner also loses ${planned.cutsOffManagement} more router${planned.cutsOffManagement === 1 ? "" : "s"} until it's back`,
+      );
+    } else if ((planned.cutsOffManagementWorstCase ?? 0) > 0) {
+      lines.push(
+        `    the runner may also lose ${planned.cutsOffManagementWorstCase} more router${planned.cutsOffManagementWorstCase === 1 ? "" : "s"} until it's back (worst case)`,
       );
     }
     for (const note of run.notes) lines.push(`    ${note}`);

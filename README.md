@@ -70,7 +70,8 @@ data you mean to use.
 | OSPF LSDB | survey, planner | The OSPF API (no login), then `OSPF_LSDB_ROUTERS` over SSH if set. The planner also takes a saved file (`--lsdb FILE`) |
 | The devices | everything | SSH |
 | MeshDB | survey (to skip supernodes and POPs), planner (active installs) | `MESHDB_API_TOKEN` |
-| UISP (optional) | planner (counts routerless nodes under their AP's node) | `UISP_*` |
+| UISP (optional) | planner (counts routerless nodes under their AP's node; stations and radio links for its layer-2 model) | `UISP_*` |
+| RouterOS exports | planner (its layer-2 model: bridges, VLANs, APs) | Saved by `survey:fleet` under `data/` |
 | RouterOS releases | stager | Each device downloads from MikroTik with RouterOS's own updater (`/system package update`) |
 
 ## Device access

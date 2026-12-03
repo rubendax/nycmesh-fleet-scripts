@@ -334,3 +334,150 @@ describe("planUpgrade", () => {
     expect(reversed.warnings[0]).toMatch(/10\.69\.0\.2 .* should go after 10\.69\.0\.3/);
   });
 });
+
+// Layer 2. exit 1 ── hub 2 ── 3, 4;  4 ── 5 ── 1 (4's backup);  3 ── 4 (mesh).
+// The 3–4 adjacency physically runs through hub 2's mesh bridge, so 3's apparent backup
+// (through 4) fails with the hub.
+describe("planUpgrade with the layer-2 model", () => {
+  const l2Links: [number, number][] = [
+    [1, 2],
+    [2, 3],
+    [2, 4],
+    [4, 5],
+    [5, 1],
+    [3, 4],
+  ];
+  const build = () => {
+    const l2Routers: Lsdb["areas"]["0.0.0.0"]["routers"] = {};
+    for (let nn = 1; nn <= 5; nn++) {
+      l2Routers[`10.69.0.${nn}`] = {
+        links: {
+          ...(nn === 1 ? { external: [{ id: "0.0.0.0/0", metric: 0 }] } : {}),
+          router: l2Links
+            .filter(([a, b]) => a === nn || b === nn)
+            .map(([a, b]) => ({ id: `10.69.0.${a === nn ? b : a}`, metric: 10 })),
+        },
+      };
+    }
+    return buildTopology({ areas: { "0.0.0.0": { routers: l2Routers } } } as Lsdb);
+  };
+  /** Mark the 3–4 adjacency (both directions) as riding on `keys`. */
+  const ride = (t: ReturnType<typeof build>, keys: string[], maybe = false) => {
+    for (const [from, to] of [
+      ["10.69.0.3", "10.69.0.4"],
+      ["10.69.0.4", "10.69.0.3"],
+    ]) {
+      for (const edge of t.edges.get(from) ?? []) {
+        if (edge.target !== to) continue;
+        if (maybe) edge.maybeCarriers = keys;
+        else edge.carriers = keys;
+      }
+    }
+  };
+  const installs = new Map([
+    [1, 0],
+    [2, 1],
+    [3, 6],
+    [4, 1],
+    [5, 1],
+  ]);
+  const run = (t: ReturnType<typeof build>, devs = [router(2)], overrides = {}) =>
+    planUpgrade({
+      devices: devs,
+      topology: t,
+      activeByNn: installs,
+      options: options({ attendedAbove: 5, ...overrides }),
+    });
+
+  it("trusts an adjacency as a backup when nothing says it rides on the device", () => {
+    const hub = find(run(build()).devices, "10.69.0.2");
+    expect(hub).toMatchObject({ outageNns: [2], outageInstalls: 1, phase: "automatic" });
+    expect(hub.outageInstallsWorstCase).toBe(1);
+  });
+
+  it("takes down an adjacency that runs through the device's equipment", () => {
+    const t = build();
+    ride(t, ["router:10.69.0.2"]);
+    const hub = find(run(t).devices, "10.69.0.2");
+    expect(hub).toMatchObject({ outageNns: [2, 3], outageInstalls: 7, phase: "attended" });
+    expect(hub.reason).toBe("7 installs cut off while it reboots");
+  });
+
+  it("decides attended on the worst case, and says so", () => {
+    const t = build();
+    ride(t, ["router:10.69.0.2"], true);
+    const out = run(t);
+    const hub = find(out.devices, "10.69.0.2");
+    expect(hub).toMatchObject({
+      outageNns: [2],
+      outageInstalls: 1,
+      outageNnsWorstCase: [2, 3],
+      outageInstallsWorstCase: 7,
+      phase: "attended",
+    });
+    expect(hub.reason).toMatch(/1 installs cut off .* up to 7 counting links that may run/);
+    expect(out.waves.find((w) => w.hosts.includes("10.69.0.2"))?.installsAtRisk).toBe(7);
+  });
+
+  it("matches a neighbour's own export too", () => {
+    const t = build();
+    ride(t, ["host:10.70.2.10"]);
+    const radio: InventoryDevice = {
+      host: "10.70.2.10",
+      nn: 2,
+      kind: "neighbor",
+      via: "10.69.0.2",
+      ok: true,
+      boardName: "wAP ac",
+      rosVersion: "6.49.13 (stable)",
+    };
+    expect(find(run(t, [radio]).devices, "10.70.2.10").outageNns).toEqual([2, 3]);
+    // A router the inventory doesn't see the radio behind doesn't take it down.
+    expect(find(run(t).devices, "10.69.0.2").outageNns).toEqual([2]);
+  });
+
+  it("takes down links riding on the radios a router powers (PoE)", () => {
+    const t = build();
+    ride(t, ["host:10.70.2.10"]);
+    // Already fixed, so it isn't rebooted itself, but it's behind router 2.
+    const radio: InventoryDevice = {
+      host: "10.70.2.10",
+      nn: 2,
+      kind: "neighbor",
+      via: "10.69.0.2",
+      ok: true,
+      boardName: "wAP ac",
+      rosVersion: "6.49.23 (long-term)",
+    };
+    const hub = find(run(t, [router(2), radio]).devices, "10.69.0.2");
+    expect(hub).toMatchObject({ outageNns: [2, 3], phase: "attended" });
+  });
+
+  it("takes down links riding on UISP radios at the router's node (PoE)", () => {
+    const t = build();
+    ride(t, ["uisp:ap-2"]);
+    const out = planUpgrade({
+      devices: [router(2), router(4)],
+      topology: t,
+      activeByNn: installs,
+      nodeRadios: new Map([[2, ["uisp:ap-2"]]]),
+      options: options({ attendedAbove: 100 }),
+    });
+    expect(find(out.devices, "10.69.0.2").outageNns).toEqual([2, 3]);
+    // Another node's router doesn't power it.
+    expect(find(out.devices, "10.69.0.4").outageNns).toEqual([4]);
+  });
+
+  it("orders a node stranded by the device's layer 2 before it", () => {
+    const devs = [router(2), router(3)];
+    const plain = run(build(), devs, { attendedAbove: 100 });
+    expect(find(plain.devices, "10.69.0.2").after).toEqual([]);
+    const t = build();
+    ride(t, ["router:10.69.0.2"]);
+    const out = run(t, devs, { attendedAbove: 100 });
+    expect(find(out.devices, "10.69.0.2").after).toEqual(["10.69.0.3"]);
+    expect(find(out.devices, "10.69.0.3").wave).toBeLessThan(
+      find(out.devices, "10.69.0.2").wave as number,
+    );
+  });
+});
