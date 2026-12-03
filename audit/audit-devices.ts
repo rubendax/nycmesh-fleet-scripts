@@ -7,7 +7,9 @@
  * - critical: a user named "ops"; log lines from the exploit ("login failure
  *   for user -2", "added by ssh:-2@"); the known attacker addresses in the log;
  *   RouterOS 7's Flagged status;
- * - review: users other than the known ones; scheduler entries and scripts
+ * - review: users other than the known ones (SERVICE_ACCOUNTS are known only in
+ *   their own group: the same name in another group is still flagged); scheduler
+ *   entries and scripts
  *   that are rare across the fleet (on --rare-threshold devices or fewer), since
  *   our own come from shared templates;
  * - info: SSH/WebFig open to any address, bandwidth-test server on.
@@ -39,6 +41,15 @@ const PRINT_TIMEOUT_SEC = 30;
 /** From CERT Polska's write-up. */
 export const ATTACKER_IPS = ["82.192.72.4", "103.102.31.18"];
 export const ROGUE_USERS = ["ops"];
+/**
+ * Accounts our own tooling creates on most devices, with the group each must be
+ * in. Matched on name and group, so an attacker reusing the name in another
+ * group (e.g. full) is still flagged.
+ */
+export const SERVICE_ACCOUNTS: Record<string, string> = {
+  oxidized: "oxidized-backup",
+  "mesh-automation": "mesh-automation-admin",
+};
 const EXPLOIT_LOG = /login failure for user -2|added by ssh:-2@/i;
 
 // ── Raw data per device ───────────────────────────────────────────────────
@@ -124,10 +135,15 @@ export interface Finding {
 
 export function findIssues(
   audits: DeviceAudit[],
-  options: { knownUsers: string[]; rareThreshold: number },
+  options: {
+    knownUsers: string[];
+    rareThreshold: number;
+    serviceAccounts?: Record<string, string>;
+  },
 ): Finding[] {
   const findings: Finding[] = [];
   const known = new Set(options.knownUsers);
+  const serviceAccounts = options.serviceAccounts ?? SERVICE_ACCOUNTS;
   const add = (a: DeviceAudit, severity: Severity, what: string) =>
     findings.push({ severity, host: a.host, nn: a.nn, identity: a.identity, what });
 
@@ -161,6 +177,15 @@ export function findIssues(
           "critical",
           `user "${user.name}" (group ${user.group}): the account the attackers create`,
         );
+      } else if (Object.hasOwn(serviceAccounts, user.name)) {
+        const expected = serviceAccounts[user.name];
+        if (user.group !== expected) {
+          add(
+            a,
+            "review",
+            `service account "${user.name}" in group ${user.group}, expected ${expected}`,
+          );
+        }
       } else if (!known.has(user.name)) {
         add(a, "review", `unknown user "${user.name}" (group ${user.group})`);
       }
@@ -286,7 +311,10 @@ async function main(): Promise<void> {
 Read-only compromise audit of every device in the survey inventory (or the ones selected).
 
   --inventory FILE       survey inventory.json (default: newest in data)
-  --known-users a,b      users that are expected (default: the SSH login user and admin)
+  --known-users a,b      users that are expected (default: the SSH login user and admin);
+                         ${Object.entries(SERVICE_ACCOUNTS)
+                           .map(([u, g]) => `${u} (group ${g})`)
+                           .join(", ")} always are
   --rare-threshold N     flag scheduler entries/scripts on N devices or fewer (default 3)
   --workers N            devices at a time (default 16)
   --output-dir DIR       default data/audit-<stamp>`);
