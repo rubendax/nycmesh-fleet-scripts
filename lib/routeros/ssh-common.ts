@@ -9,6 +9,8 @@
  * recorded key, or a different one, is refused and never sees the password.
  */
 
+import { createConnection } from "node:net";
+
 import { Client, type ClientChannel, type SFTPWrapper } from "ssh2";
 
 import { type HostKeyCheck, hostVerifier } from "./known-hosts.ts";
@@ -167,3 +169,34 @@ export async function listRoot(conn: Connection, timeoutSec: number): Promise<Re
     }));
   });
 }
+
+/**
+ * The SSH server's identification line (e.g. "SSH-2.0-ROSSSH"), read before any login, so a
+ * tool can decline to send the fleet password to something that isn't RouterOS. Never sends
+ * credentials: it closes after the first line.
+ */
+export function sshBanner(host: string, timeoutSec: number, port = 22): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection({ host, port });
+    let buffer = "";
+    const done = (error: Error | null, line?: string) => {
+      socket.destroy();
+      if (error) reject(error);
+      else resolve(line ?? "");
+    };
+    socket.setTimeout(timeoutSec * 1000, () =>
+      done(new Error(`no SSH banner from ${host} within ${timeoutSec}s`)),
+    );
+    socket.on("error", (error) => done(new Error(`SSH to ${host}: ${error.message}`)));
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("latin1");
+      const end = buffer.indexOf("\n");
+      if (end >= 0) done(null, buffer.slice(0, end).trim());
+      else if (buffer.length > 255) done(null, buffer.slice(0, 255).trim());
+    });
+    socket.on("end", () => done(null, buffer.trim()));
+  });
+}
+
+/** RouterOS's SSH server identifies as ROSSSH. */
+export const isRouterOsBanner = (banner: string) => /^SSH-2\.0-ROSSSH\b/.test(banner);

@@ -11,9 +11,18 @@ pnpm survey:fleet --nn 227,1932         # a few nodes (a partial run)
 pnpm survey:fleet --retry data/<stamp>  # re-survey what failed in an interrupted run
 ```
 
-- **Which devices:** every OSPF router in the live LSDB with a 10.69 address, plus the MikroTiks those routers
-  see as IP neighbours (bridged radios). It skips exits, supernodes and POPs unless you pass `--include-core`.
-  It never contacts the hosts listed in `SKIPPED_HOSTS` in [`fleet-survey.ts`](fleet-survey.ts).
+- **Which devices:** everything it can find; exits, Supernodes and POPs included (it only reads):
+  - every OSPF router in the live LSDB with a 10.69 address;
+  - OSPF routers with no 10.69 address (CHRs, core gear on 10.70), at their router ID, but only after their SSH
+    server identifies as RouterOS (`SSH-2.0-ROSSSH`), so the fleet password never goes to a Linux exit or a
+    member's own router. Their NN comes from their identity;
+  - every RouterOS device any surveyed device sees as an IP neighbour on a 10.x address that isn't an OSPF
+    router's own: bridged radios, 60 GHz links, switches, netPowers, on member LANs and 10.70 subnets alike.
+    Neighbours' neighbours are followed too. A neighbour's NN is read from its identity (`nycmesh-552-…`),
+    else its member-LAN address, else the device that saw it.
+
+  It never contacts the hosts listed in `SKIPPED_HOSTS` in [`fleet-survey.ts`](fleet-survey.ts). Until Dec 2026
+  it skipped 10.70 neighbours and core nodes, which hid 37 vulnerable devices.
 - **What it reads:** identity, resources, routerboard, packages, interfaces, neighbours and `/export`. It
   only sends `print` and `export` commands ([`readonly-ssh.ts`](../lib/routeros/readonly-ssh.ts)).
 - **Host keys:** it records them in `data/known-hosts.json`. See
@@ -22,8 +31,8 @@ pnpm survey:fleet --retry data/<stamp>  # re-survey what failed in an interrupte
   `exports/<model>/<nn>-<host>.rsc` (skip these with `--no-exports`).
 
 Other tools use the **newest full run** automatically. Partial runs (`--nn`, `--max`, `--no-neighbors`) are
-saved to `partial-<stamp>/`, and `--include-core` runs to `core-<stamp>/`. Other tools only use those if you
-pass `--inventory DIR`.
+saved to `partial-<stamp>/`. Other tools only use those if you pass `--inventory DIR`. (Older `core-<stamp>/`
+runs, from the removed `--include-core`, are ignored the same way.)
 
 ## Vulnerability report
 

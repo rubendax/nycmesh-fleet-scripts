@@ -2,22 +2,23 @@
  * Fleet survey: which MikroTik hardware runs where, on which RouterOS version,
  * and how each device is configured (its /export; --no-exports to skip).
  *
- * Targets:
- * - every OSPF router in the live LSDB that has a 10.69 management address,
- *   except exits and nodes MeshDB lists as Supernode or POP (with
- *   --include-core, those too; such runs go to core-<stamp>/);
- * - MikroTik devices those routers see as IP neighbours (MNDP) on a 10.x
- *   address outside 10.68/10.69, such as bridged 60 GHz and 5 GHz radios.
- *   Neighbours aren't followed any further.
+ * Targets (comprehensive: exits, Supernodes and POPs included; the survey only reads):
+ * - every OSPF router in the live LSDB that has a 10.69 management address;
+ * - every MikroTik (RouterOS) device any surveyed device sees as an IP
+ *   neighbour (MNDP) on a 10.x address that isn't an OSPF router's own (its
+ *   router ID or a /32 it announces): bridged radios, 60 GHz links, switches,
+ *   netPowers, CHRs, on member LANs (10.96/11) and 10.70 subnets alike.
+ *   Neighbours' neighbours are followed too, keeping the OSPF router they
+ *   hang off as `via`. Missed in Dec 2026: 37 vulnerable devices on 10.70 and
+ *   at exits.
  *
  * All device access goes through lib/routeros/readonly-ssh.ts, which can only send a fixed
  * list of print/export commands. Devices are de-duplicated by serial number.
  *
  * Output (git-ignored, see lib/data-dir.ts): data/<stamp>/ for a full survey,
- * data/partial-<stamp>/ with --nn, --max or --no-neighbors, data/core-<stamp>/
- * with --include-core. The other tools pick the newest full run on their own
- * (lib/inventory.ts), so a partial or core run never quietly becomes "the
- * fleet"; pass it with --inventory to use it.
+ * data/partial-<stamp>/ with --nn, --max or --no-neighbors. The other tools pick
+ * the newest full run on their own (lib/inventory.ts), so a partial run never
+ * quietly becomes "the fleet"; pass it with --inventory to use it.
  *   inventory.json   one record per device, errors included
  *   inventory.csv    the same, flattened
  *   summary.md       counts by model, RouterOS version and radio stack
@@ -28,7 +29,6 @@
  *   pnpm survey:fleet --nn 227,1932            # a few nodes first
  *   pnpm survey:fleet                          # everything
  *   pnpm survey:fleet --no-exports             # inventory only (versions, boards), no configs
- *   pnpm survey:fleet --include-core --nn 227,713 --workers 1  # core routers
  */
 
 import {
@@ -47,7 +47,7 @@ import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
 import { formatStamp } from "../lib/files.ts";
 import { partialReasons, surveyRunPrefix } from "../lib/inventory.ts";
 import { fetchLiveLsdb } from "../lib/lsdb.ts";
-import { buildTopology } from "../lib/ospf.ts";
+import { type Lsdb, buildTopology } from "../lib/ospf.ts";
 import { knownHosts } from "../lib/routeros/known-hosts.ts";
 import {
   fileSafe,
@@ -63,6 +63,7 @@ import {
   type SshLogin,
   openReadOnlySession,
 } from "../lib/routeros/readonly-ssh.ts";
+import { isRouterOsBanner, sshBanner } from "../lib/routeros/ssh-common.ts";
 
 const DEFAULT_OUT = FLEET_DATA_DIR;
 
@@ -92,12 +93,20 @@ export const SKIPPED_HOSTS: ReadonlyMap<string, string> = new Map([
 
 export interface Target {
   host: string;
-  /** NN the device belongs to: the router's, or the one its LAN address implies. */
+  /** NN the device belongs to: the router's, or its identity's, LAN address's or finder's. */
   nn: number | null;
   kind: "router" | "neighbor";
-  /** Router that saw this neighbour, and on which interface. */
+  /** The OSPF router this neighbour hangs off (found from it, or from its neighbours). */
   via?: string;
+  /** The interface the device that saw it saw it on. */
   viaInterface?: string;
+  /** The device that saw it, when that wasn't the router itself. */
+  seenFrom?: string;
+  /**
+   * Only log in if its SSH server is RouterOS (ROSSSH banner): an OSPF router with no 10.69
+   * address can be a Linux exit or a member's own router. Its NN then comes from its identity.
+   */
+  routerOsOnly?: boolean;
 }
 
 export interface NeighborSeen {
@@ -152,10 +161,17 @@ async function surveyDevice(
   const record: DeviceRecord = { ...target, ok: false };
   let session: ReadOnlySession | null = null;
   try {
+    if (target.routerOsOnly) {
+      const banner = await sshBanner(target.host, CONNECT_TIMEOUT_SEC);
+      if (!isRouterOsBanner(banner)) {
+        throw new Error(`not RouterOS (SSH banner "${banner}"): not logged in`);
+      }
+    }
     session = await openReadOnlySession(target.host, login, CONNECT_TIMEOUT_SEC);
     const s = session;
 
     record.identity = parseKeyValuePrint(await s.run("identity", PRINT_TIMEOUT_SEC)).name;
+    if (record.nn === null && record.identity) record.nn = nnFromIdentity(record.identity);
 
     const resource = parseKeyValuePrint(await s.run("resource", PRINT_TIMEOUT_SEC));
     // Only RouterOS answers with a version and board name: send nothing more to anything else.
@@ -256,30 +272,58 @@ function withDeadline<T>(promise: Promise<T>, ms: number, what: string): Promise
   ]).finally(() => clearTimeout(timer));
 }
 
+/** "nycmesh-552-omni-switch" → 552; null without one. */
+export function nnFromIdentity(identity: string): number | null {
+  const m = /^nycmesh-(\d{1,5})(?:-|$)/i.exec(identity.trim());
+  return m ? Number(m[1]) : null;
+}
+
+const PRIVATE_10 = /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/;
+
 /**
- * MikroTik neighbours of a router worth surveying on their own: only those on a
- * node LAN (10.96/11), whose NN the address gives, so exclusions always apply.
- * Neighbours on 10.68/10.69 or on 10.70 link addresses are other nodes' OSPF
- * routers, which the LSDB already lists under their own NN.
+ * MikroTik neighbours of a surveyed device worth surveying on their own: any RouterOS device on
+ * a 10.x address, except the OSPF routers' own addresses (`routerAddresses`: router IDs and the
+ * /32s they announce), which are surveyed as routers under their own NN. Its NN: from its
+ * identity (nycmesh-<nn>-…), else its member-LAN address (10.96/11), else the device that saw it.
+ * `via` stays the OSPF router it hangs off, so the planner can place it.
  */
-export function neighborTargets(router: DeviceRecord): Target[] {
-  return (router.neighbors ?? []).flatMap((n): Target[] => {
+export function neighborTargets(
+  device: DeviceRecord,
+  routerAddresses: ReadonlySet<string> = new Set(),
+): Target[] {
+  const via = device.kind === "router" ? device.host : (device.via ?? device.host);
+  return (device.neighbors ?? []).flatMap((n): Target[] => {
     const address = n.address.trim();
-    const nn = nnFromLanAddress(address);
-    if (!/mikrotik/i.test(n.platform) || nn === null) return [];
+    if (!/mikrotik/i.test(n.platform) || !PRIVATE_10.test(address)) return [];
+    if (routerAddresses.has(address) || address === device.host) return [];
     // SwOS switches (CSS…, version 2.x) announce themselves as MikroTik but have no SSH.
     const major = rosMajorVersion(n.version);
     if (/^CSS/i.test(n.board) || (major !== null && major < 6)) return [];
+    const nn = nnFromIdentity(n.identity) ?? nnFromLanAddress(address) ?? device.nn;
     return [
       {
         host: address,
         nn,
         kind: "neighbor",
-        via: router.host,
+        via,
         viaInterface: n.interface,
+        ...(device.kind === "router" ? {} : { seenFrom: device.host }),
       },
     ];
   });
+}
+
+/** The addresses OSPF routers own: router IDs and the /32 stubs they announce. */
+export function ospfRouterAddresses(lsdb: Lsdb): Set<string> {
+  const addresses = new Set<string>();
+  for (const [routerId, router] of Object.entries(lsdb.areas["0.0.0.0"]?.routers ?? {})) {
+    addresses.add(routerId);
+    for (const stub of router.links?.stubnet ?? []) {
+      const id = String(stub.id);
+      if (id.endsWith("/32")) addresses.add(id.slice(0, -3));
+    }
+  }
+  return addresses;
 }
 
 // ── Pool ──────────────────────────────────────────────────────────────────
@@ -433,7 +477,10 @@ interface RunOptions {
   max: number | null;
   exports: boolean;
   noNeighbors: boolean;
-  /** Also survey exits, Supernodes and POPs. Absent in runs from before the option existed. */
+  /**
+   * Runs from before Dec 2026 only: --include-core (core routers only, in core-<stamp>/). Exits,
+   * Supernodes and POPs are now always surveyed.
+   */
   includeCore?: boolean;
 }
 
@@ -491,10 +538,9 @@ const HELP = [
   "  --no-exports       don't save each device's /export (saved by default; the",
   "                     fleet tools read their targets and identities from them)",
   "  --no-neighbors     routers only",
-  "  --include-core     also survey exits, Supernodes and POPs (skipped by default);",
-  "                     the run goes to core-<stamp>/ so upgrade planning ignores it",
   "                     (--nn, --max and --no-neighbors runs go to partial-<stamp>/,",
   "                     which the other tools ignore unless passed with --inventory)",
+  "  Exits, Supernodes and POPs are always surveyed (it only reads).",
   `  --out DIR          output root (default ${DEFAULT_OUT})`,
   "  --retry RUN_DIR    finish an earlier run in place: re-survey what failed (or",
   "                     whose export failed) and anything it never reached, with",
@@ -516,7 +562,6 @@ async function main(): Promise<void> {
       exports: { type: "boolean", default: false },
       "no-exports": { type: "boolean", default: false },
       "no-neighbors": { type: "boolean", default: false },
-      "include-core": { type: "boolean", default: false },
       "targets-only": { type: "boolean", default: false },
       out: { type: "string" },
       retry: { type: "string" },
@@ -557,7 +602,6 @@ async function main(): Promise<void> {
       max: Number.parseInt(args.max ?? "", 10) || null,
       exports: !args["no-exports"],
       noNeighbors: Boolean(args["no-neighbors"]),
-      includeCore: Boolean(args["include-core"]),
     };
   }
   const workers = Number.parseInt(args.workers ?? "", 10) || 8;
@@ -577,9 +621,8 @@ async function main(): Promise<void> {
   };
   if (retryDir) log(`\n=== Retry of ${retryDir} with options ${JSON.stringify(options)} ===`);
   const partial = partialReasons(options);
-  const scopeNote = options.includeCore
-    ? "Core run (--include-core): the other tools won't use it as the fleet inventory."
-    : partial.length > 0
+  const scopeNote =
+    partial.length > 0
       ? `Partial run (${partial.join(", ")}): the other tools won't use it as the fleet inventory unless passed with --inventory.`
       : null;
   if (scopeNote && outDir) log(scopeNote);
@@ -603,18 +646,18 @@ async function main(): Promise<void> {
   const [{ lsdb, source: lsdbSource }, nodes] = await Promise.all([fetchLiveLsdb(), getAllNodes()]);
   log(`OSPF LSDB from ${lsdbSource}`);
   const topology = buildTopology(lsdb);
-
-  // Supernodes and POPs carry too much to touch casually, and aren't what member templates are
-  // for: they're only surveyed when asked for (--include-core).
-  if (!options.includeCore) {
-    for (const node of nodes) {
-      if ((node.type === "Supernode" || node.type === "POP") && node.network_number != null) {
-        excludeNns.add(node.network_number);
-      }
+  // OSPF routers are surveyed as routers: their own addresses aren't followed as neighbours.
+  const routerAddresses = ospfRouterAddresses(lsdb);
+  // Exits, Supernodes and POPs are surveyed like everything else (reading changes nothing); the
+  // planner makes their devices attended.
+  const coreNns = new Set<number>();
+  for (const node of nodes) {
+    if ((node.type === "Supernode" || node.type === "POP") && node.network_number != null) {
+      coreNns.add(node.network_number);
     }
-    for (const router of topology.routers.values()) {
-      if (router.isExit && router.nn !== null) excludeNns.add(router.nn);
-    }
+  }
+  for (const router of topology.routers.values()) {
+    if (router.isExit && router.nn !== null) coreNns.add(router.nn);
   }
 
   const allowed = (nn: number | null) =>
@@ -622,23 +665,25 @@ async function main(): Promise<void> {
       ? onlyNns.size === 0
       : !excludeNns.has(nn) && (onlyNns.size === 0 || onlyNns.has(nn));
 
-  const routers: Target[] = [...topology.routers.values()]
-    .filter(
-      (r) =>
-        r.mgmtIp &&
-        r.nn !== null &&
-        !SKIPPED_HOSTS.has(r.mgmtIp) &&
-        (options.includeCore || !r.isExit) &&
-        allowed(r.nn),
-    )
-    .map((r) => ({ host: r.mgmtIp as string, nn: r.nn, kind: "router" as const }))
-    .slice(0, options.max ?? Number.POSITIVE_INFINITY);
+  const routers: Target[] = [
+    ...[...topology.routers.values()]
+      .filter((r) => r.mgmtIp && r.nn !== null && !SKIPPED_HOSTS.has(r.mgmtIp) && allowed(r.nn))
+      .map((r): Target => ({ host: r.mgmtIp as string, nn: r.nn, kind: "router" })),
+    // OSPF routers with no 10.69 address (CHRs, core gear on 10.70), at their router ID, only if
+    // they're RouterOS. Missed until Dec 2026 (nycmesh-11-chr, nycmesh-713-chr). Their NN comes
+    // from their identity, so --nn runs leave them out.
+    ...(onlyNns.size > 0
+      ? []
+      : [...topology.routers.values()]
+          .filter((r) => !r.mgmtIp && !SKIPPED_HOSTS.has(r.routerId))
+          .map(
+            (r): Target => ({ host: r.routerId, nn: null, kind: "router", routerOsOnly: true }),
+          )),
+  ].slice(0, options.max ?? Number.POSITIVE_INFINITY);
 
   const notes = [
     `${topology.routers.size} routers in the LSDB; ${routers.length} selected.`,
-    options.includeCore
-      ? `Excluded: ${excludeNns.size} NNs (--exclude-nn); exits, Supernodes and POPs included.`
-      : `Excluded: ${excludeNns.size} NNs (Supernodes, POPs, exits and --exclude-nn).`,
+    `Excluded: ${excludeNns.size} NNs (--exclude-nn). Core NNs (exits, Supernodes, POPs) surveyed too: ${[...coreNns].sort((a, b) => a - b).join(", ") || "none"}.`,
     `Never contacted (SKIPPED_HOSTS): ${[...SKIPPED_HOSTS].map(([host, why]) => `${host} (${why})`).join(", ")}.`,
   ];
   for (const note of notes) log(note);
@@ -658,8 +703,8 @@ async function main(): Promise<void> {
     // Neighbours are retried only if the current rules would still follow them.
     const eligibleNeighbors = new Set(
       previous
-        .filter((r) => r.ok && r.kind === "router")
-        .flatMap((r) => neighborTargets(r).map((t) => t.host)),
+        .filter((r) => r.ok)
+        .flatMap((r) => neighborTargets(r, routerAddresses).map((t) => t.host)),
     );
     const dropped = previous.filter(
       (r) => !r.ok && r.kind === "neighbor" && !eligibleNeighbors.has(r.host),
@@ -680,17 +725,31 @@ async function main(): Promise<void> {
       );
     }
     const previousHosts = new Set(previous.map((r) => r.host));
-    const unreached = routers.filter((r) => !previousHosts.has(r.host));
+    // Never reached: routers, and neighbours the current rules would follow (an older run's
+    // narrower rules skipped them).
+    const unreached = [
+      ...routers.filter((r) => !previousHosts.has(r.host)),
+      ...previous
+        .filter((r) => r.ok)
+        .flatMap((r) => neighborTargets(r, routerAddresses))
+        .filter(
+          (t, i, all) =>
+            !previousHosts.has(t.host) && all.findIndex((x) => x.host === t.host) === i,
+        )
+        .filter((t) => !SKIPPED_HOSTS.has(t.host) && allowed(t.nn)),
+    ];
     records.push(...kept);
     for (const r of previous) queued.add(r.host);
     targets = [
       ...retry.map(
-        ({ host, nn, kind, via, viaInterface }): Target => ({
+        ({ host, nn, kind, via, viaInterface, seenFrom, routerOsOnly }): Target => ({
           host,
           nn,
           kind,
           ...(via ? { via } : {}),
           ...(viaInterface ? { viaInterface } : {}),
+          ...(seenFrom ? { seenFrom } : {}),
+          ...(routerOsOnly ? { routerOsOnly } : {}),
         }),
       ),
       ...unreached,
@@ -751,8 +810,9 @@ async function main(): Promise<void> {
     if (record.exportFile) exportsSaved += 1;
     if (record.exportError) exportErrors += 1;
 
-    if (record.kind === "router" && record.ok && !options.noNeighbors) {
-      for (const n of neighborTargets(record)) {
+    // Every device's neighbours: radios, switches and 60 GHz links hang off each other too.
+    if (record.ok && !options.noNeighbors) {
+      for (const n of neighborTargets(record, routerAddresses)) {
         if (queued.has(n.host) || SKIPPED_HOSTS.has(n.host) || !allowed(n.nn)) continue;
         queued.add(n.host);
         added += 1;

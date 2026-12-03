@@ -104,6 +104,12 @@ export interface PlanOptions {
   canaryNns: number[];
   /** NNs whose devices are always attended (e.g. hubs), whatever their outage. */
   attendedNns: number[];
+  /**
+   * Core NNs: MeshDB Supernodes and POPs. Their devices, and every exit's (from the LSDB), are
+   * always attended, whatever the outage model says (backup paths make it rate them low-risk),
+   * so they're never automatic and never canaries.
+   */
+  coreNns?: number[];
   /** NNs left out of the plan altogether. */
   excludeNns: number[];
   /** Why each named NN (attended, exclude, --canary-nn) is there, keyed by NN. */
@@ -262,6 +268,11 @@ export function planUpgrade(
   const warnings: string[] = [];
   const excluded = new Set(options.excludeNns);
   const attendedNns = new Set(options.attendedNns ?? []);
+  const coreNns = new Set(options.coreNns ?? []);
+  const exitNns = new Set<number>();
+  for (const router of topology.routers.values()) {
+    if (router.isExit && router.nn !== null) exitNns.add(router.nn);
+  }
   const note = (nn: number, fallback: string) => options.nnNotes?.[String(nn)] ?? fallback;
 
   const toExit = createRouterReachability(topology);
@@ -428,6 +439,9 @@ export function planUpgrade(
     } else if (managedNow && !managedNow.has(anchor)) {
       item.phase = "manual";
       item.reason = "no route from the management host right now";
+    } else if (device.nn !== null && (exitNns.has(device.nn) || coreNns.has(device.nn))) {
+      item.phase = "attended";
+      item.reason = `core node (${exitNns.has(device.nn) ? "exit" : "Supernode/POP"}): always attended${item.outageInstalls ? `; ${item.outageInstalls} installs cut off while it reboots` : ""}`;
     } else if (item.cutsOffManagement > 0) {
       item.phase = "attended";
       item.reason = `on the management host's path: the runner loses ${item.cutsOffManagement} more routers while it reboots`;
@@ -974,11 +988,19 @@ async function main(): Promise<void> {
       if (router.nn !== null) activeByNn.set(router.nn, 1);
   } else {
     // meshdb.server.ts reads the environment at import time.
-    const { getAllInstalls, getAllDevices } = await import("../lib/meshdb.ts");
-    const [installs, meshDevices] = await Promise.all([
+    const { getAllInstalls, getAllDevices, getAllNodes } = await import("../lib/meshdb.ts");
+    const [installs, meshDevices, nodes] = await Promise.all([
       getAllInstalls({ status: "Active" }),
       args["no-uisp"] ? Promise.resolve([]) : getAllDevices(),
+      getAllNodes(),
     ]);
+    options.coreNns = nodes
+      .filter((n) => (n.type === "Supernode" || n.type === "POP") && n.network_number != null)
+      .map((n) => n.network_number as number)
+      .sort((a, b) => a - b);
+    console.log(
+      `Core NNs (Supernodes, POPs; always attended): ${options.coreNns.join(", ") || "none"}`,
+    );
     for (const install of installs) {
       const nn = install.node?.network_number;
       if (install.status !== "Active" || nn == null) continue;

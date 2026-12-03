@@ -244,6 +244,22 @@ describe("planUpgrade", () => {
     expect(find(out, "10.69.0.9").phase).toBe("manual");
   });
 
+  it("always attends exits, Supernodes and POPs, and never makes them canaries", () => {
+    const { devices: out } = planUpgrade({
+      devices: [...devices, router(1)],
+      topology,
+      activeByNn,
+      options: options({ coreNns: [5], canaries: 20 }),
+    });
+    // NN 1 is the exit (default route in the LSDB).
+    expect(find(out, "10.69.0.1").phase).toBe("attended");
+    expect(find(out, "10.69.0.1").reason).toMatch(/^core node \(exit\): always attended/);
+    // NN 5 has a backup path (via 6), so it would be an automatic leaf: as a Supernode, attended.
+    expect(find(out, "10.69.0.5").phase).toBe("attended");
+    expect(find(out, "10.69.0.5").reason).toMatch(/^core node \(Supernode\/POP\): always attended/);
+    expect(out.filter((d) => d.phase === "canary").map((d) => d.nn)).not.toContain(5);
+  });
+
   it("packs waves into nights", () => {
     const { waves } = plan({ wavesPerNight: 1, maxWaveSize: 1 });
     const automatic = waves.filter((w) => w.phase === "automatic");

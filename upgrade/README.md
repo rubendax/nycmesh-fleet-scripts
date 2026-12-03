@@ -177,6 +177,9 @@ How it plans:
 - **Order:** downstream before upstream, and radios before their router.
 - **Waves:** devices share a wave only if their outages don't overlap and neither is the other's backup. Waves
   are capped by device count and by installs at risk.
+- **Core nodes:** every device at an exit (from the LSDB) or a Supernode/POP (from MeshDB) is attended,
+  whatever the outage model says: backup paths make it rate them low-risk. So they're never automatic and
+  never canaries.
 - **Canaries:** leaf devices, one per board/architecture class before a second from any class, fewest installs
   first. The plan explains why it picked each one. They are a coverage sample, not a list of devices someone
   can drive to.
