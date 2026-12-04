@@ -96,6 +96,10 @@ const SETTLE_POLL_SEC = 5;
  * reboot installs the download.
  */
 export const DEFAULT_RAM_HEADROOM = 32 * 1024 * 1024;
+/** Default free flash to leave after the download, where the root isn't a RAM disk. */
+export const DEFAULT_SPACE_MARGIN = 512 * 1024;
+/** Default seconds one download may take. */
+export const DEFAULT_DOWNLOAD_TIMEOUT_SEC = 600;
 
 /** What the combined RouterOS 6 package contains: these aren't extra packages. */
 export const V6_BUNDLED = new Set([
@@ -297,8 +301,15 @@ export interface DeviceResult {
 export interface RunOptions extends CheckOptions {
   mode: Mode;
   downloadTimeoutSec: number;
+  /**
+   * The upgrade runner's version pin: why the release the channel offers mustn't be downloaded,
+   * or null. Checked after checking for updates, before downloading.
+   */
+  releaseVeto?: (release: string) => string | null;
   /** Tests only. */
   sshPort?: number;
+  /** Tests only (the runner's): where a planned host really listens. */
+  connectTo?: (host: string) => { host: string; port: number };
   /** Tests only: seconds between status polls after a download. */
   pollSec?: number;
 }
@@ -366,6 +377,11 @@ export async function stageDevice(
   device: PlannedDevice,
   login: SshLogin,
   options: RunOptions,
+  /**
+   * Where the device answers now, when its (DHCP) address moved (the upgrade runner's
+   * preflight finds those). It must still present the host key recorded for device.host.
+   */
+  address: string = device.host,
 ): Promise<DeviceResult> {
   const started = Date.now();
   const result: DeviceResult = {
@@ -382,7 +398,9 @@ export async function stageDevice(
   };
   let session: StagingSession | null = null;
   try {
-    session = await openStagingSession(device.host, login, CONNECT_TIMEOUT_SEC, options.sshPort);
+    const target = options.connectTo?.(address) ?? { host: address, port: options.sshPort ?? 22 };
+    const keyOf = options.connectTo?.(device.host).host ?? device.host;
+    session = await openStagingSession(target.host, login, CONNECT_TIMEOUT_SEC, target.port, keyOf);
     const facts = await readFacts(session);
     Object.assign(result, {
       version: facts.version,
@@ -467,8 +485,9 @@ export async function stageDevice(
     }
     const release = bareVersion(offered.latest);
     const why = releaseProblem(release, facts.version, options.versions);
-    if (why) {
-      result.problems.push(`${options.channel} offers ${release}: ${why}; nothing downloaded`);
+    const veto = why ?? options.releaseVeto?.(release) ?? null;
+    if (veto) {
+      result.problems.push(`${options.channel} offers ${release}: ${veto}; nothing downloaded`);
       result.outcome = "blocked";
       return result;
     }
@@ -650,9 +669,9 @@ async function main(): Promise<void> {
       "remove-uploads": { type: "boolean", default: false },
       channel: { type: "string", default: "long-term" },
       workers: { type: "string", default: "8" },
-      "space-margin-kib": { type: "string", default: "512" },
-      "ram-headroom-mib": { type: "string", default: "32" },
-      "download-timeout": { type: "string", default: "600" },
+      "space-margin-kib": { type: "string", default: String(DEFAULT_SPACE_MARGIN / 1024) },
+      "ram-headroom-mib": { type: "string", default: String(DEFAULT_RAM_HEADROOM / 1024 / 1024) },
+      "download-timeout": { type: "string", default: String(DEFAULT_DOWNLOAD_TIMEOUT_SEC) },
       "output-dir": { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     } as const,

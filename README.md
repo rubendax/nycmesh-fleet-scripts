@@ -56,7 +56,7 @@ MESHDB_API_TOKEN=            # read-only; skip with --no-meshdb
 | `pnpm survey:fleet` | [Survey the fleet](survey/README.md) |
 | `pnpm vuln-report data/<stamp>` | [List vulnerable devices](survey/README.md#vulnerability-report) |
 | `pnpm audit:fleet` | [Compromise audit](audit/README.md) |
-| `pnpm plan:fleet-upgrade` / `stage:fleet-upgrade` / `upgrade:fleet` / `check:fleet-upgrade` | [Upgrade](upgrade/README.md) |
+| `pnpm plan:fleet-upgrade` / `upgrade:fleet` / `check:fleet-upgrade` (and `stage:fleet-upgrade` to check or undo a download) | [Upgrade](upgrade/README.md) |
 | `pnpm fix:meshaddr-accept` / `fix:bridge-filters` / `fix:graphing` | [Config fixes](fixes/README.md) |
 | `pnpm test` / `typecheck` / `lint` | Check the code |
 

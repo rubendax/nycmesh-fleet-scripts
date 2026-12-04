@@ -92,8 +92,13 @@ export async function openStagingSession(
   connectTimeoutSec: number,
   /** Tests only: the fake RouterOS listens elsewhere. */
   port = 22,
+  /**
+   * The address whose recorded host key it must present, when `host` is where a (DHCP) device
+   * moved to (the upgrade runner finds those); default `host`.
+   */
+  keyOf: string = host,
 ): Promise<StagingSession> {
-  const conn = await connect(host, login, connectTimeoutSec, port);
+  const conn = await connect(host, login, connectTimeoutSec, port, { policy: "require", keyOf });
   return {
     run: (key, timeoutSec) => {
       const command = STAGING_COMMANDS[key];

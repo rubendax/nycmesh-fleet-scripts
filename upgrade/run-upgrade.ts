@@ -6,22 +6,34 @@
  *
  * Per wave:
  * 1. Preflight, in parallel: the device is who the plan says, still needs the
- *    upgrade, and RouterOS's own updater has a patched release downloaded from
- *    our channel (--channel, default long-term; pnpm stage:fleet-upgrade
- *    --download), with no .npk file waiting next to it. A download from
- *    another channel isn't rebooted into: --download replaces it. Outside the canary phase, that release must be one some device has
- *    already come back healthy on in an earlier --reboot run (the version
- *    pin), so a new release from MikroTik goes through the canaries first.
- *    Save its config export locally (and a binary backup with
- *    --binary-backup). Record a baseline: OSPF neighbours in Full, running
- *    (non-dynamic, non-wireless) interfaces, wireless registrations.
+ *    upgrade, and has no .npk file waiting to install. RouterOS's own updater:
+ *    a patched release already downloaded from our channel (--channel,
+ *    default long-term) is used; with nothing downloaded (or another
+ *    channel's download), the stager's own check (stage-packages.ts) must
+ *    find room for one. Something else waiting (unpatched, testing, v6 → v7)
+ *    leaves the device alone (update-pending). Save its config export
+ *    locally (and a binary backup with --binary-backup). Record a baseline:
+ *    OSPF neighbours in Full, running (non-dynamic, non-wireless)
+ *    interfaces, wireless registrations.
  *    Devices that fail preflight are left out of the wave, not rebooted. If
  *    more than --max-preflight-failed of the wave can't be reached (no SSH
  *    session, or a command timed out), the run stops: that's more likely the
  *    path to them than the devices. Devices that answer but aren't ready
- *    (nothing staged, wrong identity, a package file waiting) don't count.
- * 2. Reboot every device that passed, at once (the planner made sure their
- *    outages don't overlap).
+ *    (wrong identity, no room, a package file waiting) don't count.
+ * 2. Download, right before the reboot (after any prompt): the stager's own
+ *    per-device code checks again, checks for updates on our channel, and
+ *    downloads the patched release it offers. Outside the canary phase, that
+ *    release must be one some device has already come back healthy on in an
+ *    earlier --reboot run (the version pin), so a new release from MikroTik
+ *    goes through the canaries first; an unproven one isn't downloaded. A
+ *    device whose download doesn't happen is left out (not-downloaded); if
+ *    more than --max-preflight-failed of the downloads fail outright, the
+ *    run stops. Then reboot every device that has its download, at once (the
+ *    planner made sure their outages don't overlap).
+ *    Nothing is left downloaded on a device the run doesn't reboot: if the
+ *    run stops, is stopped, or a device can't be reached to reboot it, its
+ *    download is cancelled. One that can't be cancelled is listed at the end
+ *    with the command to do it.
  * 3. Wait for each to come back (its uptime has restarted) on the target
  *    version, then for its *stable* baseline to return (--stable-min, default
  *    60: up at least that long before the reboot): those OSPF neighbours in
@@ -55,9 +67,9 @@
  *
  * Without --reboot it's a dry run: preflight and baselines only, nothing
  * changed (no binary backup either). --reboot only starts waves inside
- * --window (default 03:00-06:00, local time) unless --ignore-window. With
- * --wait-for-window, a run started before the window waits for it to open
- * (only before the first wave, and for at most 12 hours).
+ * --window (default 03:00-06:00, local time) unless --ignore-window. A run
+ * started before the window waits for it to open (only before the first
+ * wave, and for at most 12 hours).
  * Attended waves ask first (--confirm asks for every wave), showing why the
  * device needs a person, what goes down with it and what preflight saw: y
  * reboots, s skips it (it stays on its old version; the next run asks
@@ -125,7 +137,14 @@ import {
 } from "./pending-update.ts";
 import { type Selection, describePlan, resolvePlan, selectDevices } from "./plan.ts";
 import { checkRunnerLocation } from "./planner-config.ts";
-import { extraPackageNames } from "./stage-packages.ts";
+import {
+  DEFAULT_DOWNLOAD_TIMEOUT_SEC,
+  DEFAULT_RAM_HEADROOM,
+  DEFAULT_SPACE_MARGIN,
+  type RunOptions as StagingOptions,
+  extraPackageNames,
+  stageDevice,
+} from "./stage-packages.ts";
 import { type UpgradeSession, openUpgradeSession } from "./upgrade-ssh.ts";
 import { type VersionPolicy, parseRosVersion, planVersionPolicy, upgradeNeed } from "./versions.ts";
 import {
@@ -337,7 +356,7 @@ export function minutesUntilWindow(window: string, date: Date): number {
   return (start - now + 24 * 60) % (24 * 60);
 }
 
-/** The longest --wait-for-window will wait. */
+/** The longest a run waits for the window to open. */
 export const MAX_WAIT_MINUTES = 12 * 60;
 
 // ── Per device ────────────────────────────────────────────────────────────
@@ -352,6 +371,12 @@ export type DeviceState =
   | "not-rebooted"
   /** A person answered "skip" at the prompt: still on its old version; the next run asks again. */
   | "skipped"
+  /**
+   * Passed preflight, but the download right before the reboot didn't happen (no room after
+   * all, the channel offered an unproven release, the download failed): left out of the wave,
+   * not rebooted, nothing left downloaded. Not a failure; the next run tries again.
+   */
+  | "not-downloaded"
   /**
    * RouterOS's own updater has a release downloaded, which installs on the next
    * reboot: left alone, not rebooted. Not a failure (stage --cancel removes it).
@@ -384,6 +409,16 @@ export interface DeviceRun {
   wave: number | null;
   /** What preflight decided to install on it (the v6 or v7 target for its version). */
   targetVersion?: string;
+  /**
+   * Nothing (of ours) downloaded yet: the run downloads it from --channel right before
+   * rebooting its wave (another channel's download is replaced).
+   */
+  needsDownload?: boolean;
+  /**
+   * A patched release from our channel is downloaded and installs on its next reboot. If the
+   * run doesn't reboot it after all, the download is cancelled.
+   */
+  staged?: boolean;
   state: DeviceState;
   /**
    * Preflight couldn't reach it: no SSH session, or a command timed out. Only
@@ -502,8 +537,12 @@ export interface RunnerOptions {
   movedLookupEverySec?: number;
   /** Plan address → where earlier runs found the device (loadKnownMoves). */
   knownMoves?: Map<string, string>;
-  /** Plan address → why the latest staging run didn't download to it (loadStagingBlocks). */
-  stagingBlocks?: Map<string, string>;
+  /** Free RAM to keep after a download where the root is a RAM disk (bytes; default 32 MiB). */
+  ramHeadroom?: number;
+  /** Free flash to leave after a download elsewhere (bytes; default 512 KiB). */
+  spaceMargin?: number;
+  /** Seconds one download may take (default 600). */
+  downloadTimeoutSec?: number;
   /** Tests only: where a planned host really listens. */
   connectTo?: (host: string) => { host: string; port: number };
 }
@@ -741,41 +780,6 @@ export function loadKnownMoves(fleetData: string): Map<string, string> {
   return moves;
 }
 
-/**
- * Plan address → why the latest staging run (--download or --check) under
- * `fleetData` didn't download to it: blocked by a check, or an error. A later
- * run that did (or would) download clears it.
- */
-export function loadStagingBlocks(fleetData: string): Map<string, string> {
-  const blocks = new Map<string, string>();
-  if (!existsSync(fleetData)) return blocks;
-  const runs = readdirSync(fleetData)
-    .filter((name) => /^staging-\d{8}-\d{6}-(download|check)$/.test(name))
-    .sort();
-  for (const name of runs) {
-    const file = path.join(fleetData, name, "results.jsonl");
-    if (!existsSync(file)) continue;
-    const stamp = name.slice("staging-".length, "staging-".length + 15);
-    for (const line of readFileSync(file, "utf8").split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const r = JSON.parse(line) as { host?: string; outcome?: string; problems?: string[] };
-        if (!r.host) continue;
-        if (r.outcome === "blocked" || r.outcome === "error") {
-          const why = (r.problems ?? []).join("; ") || r.outcome;
-          const verb = r.outcome === "blocked" ? "blocked it" : "couldn't stage it";
-          blocks.set(r.host, `staging run ${stamp} ${verb}: ${why}`);
-        } else {
-          blocks.delete(r.host);
-        }
-      } catch {
-        // A torn last line from an interrupted run: skip it.
-      }
-    }
-  }
-  return blocks;
-}
-
 const fileSafe = (text: string) => text.replace(/[^\w.-]+/g, "_");
 
 /** A canary's latest recorded reboot result, from any earlier run under fleetData. */
@@ -900,36 +904,33 @@ export async function preflight(
       run.problems.push(`can't read its version (${snap.version || "none"})`);
       return run;
     }
-    // RouterOS's own updater staged it (pnpm stage:fleet-upgrade --download). Something else
-    // waiting (an unpatched or testing release, v6 → v7): leave the device alone; not a failure.
+    // RouterOS's own updater: what's downloaded already. Something else waiting (an unpatched or
+    // testing release, v6 → v7): leave the device alone; not a failure.
     const update = parseUpdateState(await session.run("updateStatus", PRINT_TIMEOUT_SEC));
     const decision = judgeUpdate(update, snap.version, options.versions, options.channel);
-    // Something else waiting, or a patched release from another channel than ours: never rebooted
-    // into. Left alone, not a failure; the stager's --download replaces another channel's download.
-    if (decision.kind === "skip" || decision.kind === "other-channel") {
+    if (decision.kind === "skip") {
       run.state = "update-pending";
       run.notes.push(decision.note);
       return run;
     }
     const updateProblem = updateStateProblem(update);
     if (updateProblem) run.problems.push(updateProblem);
-    else if (decision.kind === "none") {
-      const blocked = options.stagingBlocks?.get(device.host);
-      run.problems.push(
-        blocked
-          ? `nothing downloaded to install; ${blocked}`
-          : "nothing downloaded to install (pnpm stage:fleet-upgrade --download)",
+    else if (decision.kind === "none" || decision.kind === "other-channel") {
+      // Downloaded right before its wave reboots (the stager's checks and download); another
+      // channel's download is replaced then.
+      run.needsDownload = true;
+      run.notes.push(
+        decision.kind === "none"
+          ? `nothing downloaded yet: downloads from ${options.channel} right before the reboot`
+          : `${decision.note.split(";")[0]}: replaced from ${options.channel} right before the reboot`,
       );
     } else {
       run.targetVersion = decision.version;
+      run.staged = true;
       run.notes.push(decision.note);
       // The version pin: outside the canary phase, only a release that's been through the fleet.
-      const proven = options.provenVersions;
-      if (proven && device.phase !== "canary" && !proven.includes(decision.version)) {
-        run.problems.push(
-          `${decision.version} hasn't come back healthy on any device yet (proven: ${proven.length ? proven.join(", ") : "none"}); let the canaries take it first, or --canary-override`,
-        );
-      }
+      const unproven = pinVeto(device, options)?.(decision.version);
+      if (unproven) run.problems.push(`${decision.version} ${unproven}`);
     }
     // A package file would install on the same reboot, next to (or instead of) the download.
     for (const file of await session.listRoot(PRINT_TIMEOUT_SEC)) {
@@ -937,6 +938,11 @@ export async function preflight(
       run.problems.push(
         `a package file is waiting to install: ${file.name} (pnpm stage:fleet-upgrade --remove-uploads)`,
       );
+    }
+    // Room for the download, by the stager's own check, so a device without it never gets as far
+    // as the prompt. (The download right before the reboot checks again.)
+    if (!run.problems.length && run.needsDownload) {
+      run.problems.push(...(await downloadCheck(device, run, login, options)));
     }
     // Who to ask if it comes back somewhere else; not worth failing preflight over.
     if (run.dhcp) {
@@ -992,6 +998,148 @@ export async function preflight(
   } finally {
     session?.close();
   }
+}
+
+// ── Downloading, right before the reboot ─────────────────────────────────
+// The stager's own per-device code (stage-packages.ts) does every check, the download and the
+// cancel; the runner only decides when.
+
+/** The stager's options, from the runner's. */
+function stagingOptions(
+  options: RunnerOptions,
+  mode: "check" | "download" | "cancel",
+): StagingOptions {
+  return {
+    mode,
+    versions: options.versions,
+    channel: options.channel,
+    spaceMargin: options.spaceMargin ?? DEFAULT_SPACE_MARGIN,
+    ramHeadroom: options.ramHeadroom ?? DEFAULT_RAM_HEADROOM,
+    downloadTimeoutSec: options.downloadTimeoutSec ?? DEFAULT_DOWNLOAD_TIMEOUT_SEC,
+    // The stager waits for "Downloaded" in up to 12 polls of 5 s; the runner's tests poll faster.
+    pollSec: Math.min(options.pollSec, 5),
+    connectTo: options.connectTo,
+  };
+}
+
+/**
+ * The version pin, for one device: why a release mustn't be installed on it, or null. Canaries
+ * aren't pinned (they're what proves a release), nor is anything with --allow-unproven-release.
+ */
+function pinVeto(
+  device: PlannedDevice,
+  options: RunnerOptions,
+): ((release: string) => string | null) | undefined {
+  const proven = options.provenVersions;
+  if (!proven || device.phase === "canary") return undefined;
+  return (release) =>
+    proven.includes(release)
+      ? null
+      : `hasn't come back healthy on any device yet (proven: ${proven.length ? proven.join(", ") : "none"}); let the canaries take it first, or --allow-unproven-release`;
+}
+
+/** Preflight: whether the stager would download to it now (room, nothing else waiting). Problems, if not. */
+async function downloadCheck(
+  device: PlannedDevice,
+  run: DeviceRun,
+  login: SshLogin,
+  options: RunnerOptions,
+): Promise<string[]> {
+  const result = await stageDevice(
+    device,
+    login,
+    stagingOptions(options, "check"),
+    run.address ?? device.host,
+  );
+  if (result.outcome === "ready") return [];
+  return result.problems.length
+    ? result.problems
+    : [`the download check says ${result.outcome}: ${result.notes.join("; ") || "no detail"}`];
+}
+
+/**
+ * Right before the wave reboots: download the patched release from our channel (pinned), by the
+ * stager's checks. Returns the stager's outcome. On anything but a download, the device is
+ * left out of the wave.
+ */
+async function downloadNow(
+  device: PlannedDevice,
+  run: DeviceRun,
+  login: SshLogin,
+  options: RunnerOptions,
+): Promise<string> {
+  const result = await stageDevice(
+    device,
+    login,
+    { ...stagingOptions(options, "download"), releaseVeto: pinVeto(device, options) },
+    run.address ?? device.host,
+  );
+  if (result.outcome === "downloaded" || result.outcome === "already-downloaded") {
+    run.staged = true;
+    run.needsDownload = false;
+    const release = result.release as string;
+    // Already there (it raced us): it never went through the pin, so check it now.
+    const unproven = pinVeto(device, options)?.(release);
+    if (unproven) {
+      run.state = "not-downloaded";
+      run.problems.push(`${release} ${unproven}`);
+      return "blocked";
+    }
+    run.targetVersion = release;
+    run.notes.push(
+      result.outcome === "downloaded"
+        ? `downloaded ${release} from ${options.channel} in ${result.downloadSec ?? 0}s`
+        : `${release} was already downloaded`,
+    );
+    return result.outcome;
+  }
+  run.state =
+    result.outcome === "update-pending"
+      ? "update-pending"
+      : result.outcome === "skip"
+        ? "already-upgraded"
+        : "not-downloaded";
+  // A download that broke off mid-way may have left something: the cleanup checks.
+  if (result.outcome === "error") run.staged = true;
+  run.problems.push(...result.problems);
+  run.notes.push(...result.notes);
+  return result.outcome;
+}
+
+/**
+ * Cancels the download on every device of the wave that has one (ours, or perhaps ours) and
+ * wasn't rebooted into it, so nothing is left to install on some later reboot. On upgraded
+ * devices the download is gone already. A device it can't cancel on keeps `staged` and gets a
+ * warning with the command to finish the job.
+ */
+async function cancelLeftovers(
+  runs: DeviceRun[],
+  byHost: Map<string, PlannedDevice>,
+  login: SshLogin,
+  options: WaveOptions,
+  log: (line: string) => void,
+): Promise<void> {
+  for (const run of runs) if (run.state === "upgraded") run.staged = false;
+  const left = runs.filter((run) => run.staged);
+  if (!left.length) return;
+  log(`Cancelling the download on ${left.length} device(s) that weren't rebooted`);
+  await pool(left, options.workers, async (run) => {
+    const result = await stageDevice(
+      byHost.get(run.host) as PlannedDevice,
+      login,
+      stagingOptions(options, "cancel"),
+      run.address ?? run.host,
+    );
+    if (result.outcome === "cancelled" || result.outcome === "nothing-to-cancel") {
+      run.staged = false;
+      if (result.outcome === "cancelled")
+        run.notes.push("not rebooted: its download was cancelled");
+      return;
+    }
+    const warning = `not rebooted, and its download couldn't be cancelled (${result.problems.join("; ") || result.outcome}): it installs on its next reboot. Cancel it: pnpm stage:fleet-upgrade --host ${run.host} --cancel`;
+    run.warnings = [...(run.warnings ?? []), warning];
+    log(`  WARNING: NN ${run.nn ?? "?"} ${run.host}: ${warning}`);
+  });
 }
 
 /** Reboot a device that passed preflight, wait for it, and check it. Updates `run`. */
@@ -1464,156 +1612,217 @@ export async function runWaves(
     log(`\nWave ${wave}: ${members.length} devices — preflight`);
     const runs = await pool(members, options.workers, (d) => preflight(d, login, options));
     all.push(...runs);
-    for (const run of runs) {
-      log(
-        `  ${run.state.padEnd(17)} NN ${String(run.nn).padEnd(5)} ${run.host.padEnd(15)} ${run.identity}${run.address ? ` (now at ${run.address})` : ""}${run.problems.length ? ` — ${run.problems.join("; ")}` : ""}${run.keeps?.length ? ` (keeps ${run.keeps.join(", ")})` : ""}${run.notes.length ? ` — ${run.notes.join("; ")}` : ""}`,
-      );
-    }
-    // Not rebooted this run: anything planned to go after them gets the same warning as a skip.
-    for (const run of runs) if (run.state === "update-pending") skipped.add(run.host);
-    // Devices that answered but aren't ready are just left out; only unreachable ones say
-    // something about the path to the rest of the wave.
-    const unreachable = runs.filter((r) => r.state === "preflight-failed" && r.unreachable);
-    const ready = runs.filter((r) => r.state === "ready");
-    if (unreachable.length > Math.max(options.maxPreflightFailed * members.length, 0)) {
-      runs.forEach(record);
-      const which = unreachable
-        .map((r) => `NN ${r.nn ?? "?"} ${r.host} (${r.problems[0] ?? "no answer"})`)
-        .join(", ");
-      return {
-        devices: all,
-        stoppedAt: wave,
-        stopReason: `${unreachable.length} of ${members.length} devices in wave ${wave} couldn't be reached in preflight: ${which}. Check the path from this runner to them (--max-preflight-failed to allow more)`,
-      };
-    }
-
-    // Attended: which routers it cuts off answer now. They must answer again before the run
-    // moves on. Taken in a dry run too, so the person sees it before the night.
-    if (attended) {
-      const byHost = new Map(members.map((d) => [d.host, d]));
-      for (const run of ready) {
-        const planned = byHost.get(run.host) as PlannedDevice;
-        run.downstream = await downstreamBaseline(planned, options);
-        const line = describeDownstream(run.downstream, options.planDevices);
-        run.notes.push(line);
-        log(`  NN ${run.nn ?? "?"} ${run.identity}: ${line}`);
+    // Whatever happens from here on (a stop, Ctrl-C, an error), a download on a device this
+    // wave didn't reboot is cancelled before the run moves on or ends.
+    try {
+      for (const run of runs) {
+        log(
+          `  ${run.state.padEnd(17)} NN ${String(run.nn).padEnd(5)} ${run.host.padEnd(15)} ${run.identity}${run.address ? ` (now at ${run.address})` : ""}${run.problems.length ? ` — ${run.problems.join("; ")}` : ""}${run.keeps?.length ? ` (keeps ${run.keeps.join(", ")})` : ""}${run.notes.length ? ` — ${run.notes.join("; ")}` : ""}`,
+        );
       }
-    }
-
-    if (options.reboot && options.shouldStop?.()) {
-      runs.forEach(record);
-      return {
-        devices: all,
-        stoppedAt: wave,
-        stopReason: `stopped (Ctrl-C) after preflight, before rebooting wave ${wave}`,
-      };
-    }
-    if (!options.reboot) {
-      for (const run of ready) run.state = "dry-run-ok";
-      runs.forEach(record);
-      continue;
-    }
-    if (ready.length === 0) {
-      runs.forEach(record);
-      continue;
-    }
-
-    const asks =
-      options.confirmAll || (attended && (!continuous || members.some(asksEvenWhenContinuous)));
-    if (attended && !asks) {
-      log(
-        `Wave ${wave}: attended, going without asking (--attended-continuous, confirmed at the start)`,
-      );
-    }
-    if (asks) {
-      const byHost = new Map(members.map((d) => [d.host, d]));
-      const answer = parseAnswer(
-        await ask(
-          waveQuestion(
-            wave,
-            ready.map((run) => ({ run, planned: byHost.get(run.host) as PlannedDevice })),
-            skipped,
-          ),
-        ),
-      );
-      if (answer === "stop") {
+      // Not rebooted this run: anything planned to go after them gets the same warning as a skip.
+      for (const run of runs) if (run.state === "update-pending") skipped.add(run.host);
+      // Devices that answered but aren't ready are just left out; only unreachable ones say
+      // something about the path to the rest of the wave.
+      const unreachable = runs.filter((r) => r.state === "preflight-failed" && r.unreachable);
+      const ready = runs.filter((r) => r.state === "ready");
+      if (unreachable.length > Math.max(options.maxPreflightFailed * members.length, 0)) {
         runs.forEach(record);
-        return { devices: all, stoppedAt: wave, stopReason: `wave ${wave} not confirmed` };
+        const which = unreachable
+          .map((r) => `NN ${r.nn ?? "?"} ${r.host} (${r.problems[0] ?? "no answer"})`)
+          .join(", ");
+        return {
+          devices: all,
+          stoppedAt: wave,
+          stopReason: `${unreachable.length} of ${members.length} devices in wave ${wave} couldn't be reached in preflight: ${which}. Check the path from this runner to them (--max-preflight-failed to allow more)`,
+        };
       }
-      if (answer === "skip") {
+
+      // Attended: which routers it cuts off answer now. They must answer again before the run
+      // moves on. Taken in a dry run too, so the person sees it before the night.
+      if (attended) {
+        const byHost = new Map(members.map((d) => [d.host, d]));
         for (const run of ready) {
-          run.state = "skipped";
-          run.notes.push("skipped at the prompt; still on its old version");
-          skipped.add(run.host);
+          const planned = byHost.get(run.host) as PlannedDevice;
+          run.downstream = await downstreamBaseline(planned, options);
+          const line = describeDownstream(run.downstream, options.planDevices);
+          run.notes.push(line);
+          log(`  NN ${run.nn ?? "?"} ${run.identity}: ${line}`);
         }
+      }
+
+      if (options.reboot && options.shouldStop?.()) {
         runs.forEach(record);
-        log(`Wave ${wave}: skipped ${ready.map((r) => `NN ${r.nn} ${r.identity}`).join(", ")}`);
+        return {
+          devices: all,
+          stoppedAt: wave,
+          stopReason: `stopped (Ctrl-C) after preflight, before rebooting wave ${wave}`,
+        };
+      }
+      if (!options.reboot) {
+        for (const run of ready) run.state = "dry-run-ok";
+        runs.forEach(record);
         continue;
       }
-      // An answer can take a while: don't start rebooting after the window has closed.
+      if (ready.length === 0) {
+        runs.forEach(record);
+        continue;
+      }
+
+      const asks =
+        options.confirmAll || (attended && (!continuous || members.some(asksEvenWhenContinuous)));
+      if (attended && !asks) {
+        log(
+          `Wave ${wave}: attended, going without asking (--attended-continuous, confirmed at the start)`,
+        );
+      }
+      if (asks) {
+        const byHost = new Map(members.map((d) => [d.host, d]));
+        const answer = parseAnswer(
+          await ask(
+            waveQuestion(
+              wave,
+              ready.map((run) => ({ run, planned: byHost.get(run.host) as PlannedDevice })),
+              skipped,
+            ),
+          ),
+        );
+        if (answer === "stop") {
+          runs.forEach(record);
+          return { devices: all, stoppedAt: wave, stopReason: `wave ${wave} not confirmed` };
+        }
+        if (answer === "skip") {
+          for (const run of ready) {
+            run.state = "skipped";
+            run.notes.push("skipped at the prompt; still on its old version");
+            skipped.add(run.host);
+          }
+          runs.forEach(record);
+          log(`Wave ${wave}: skipped ${ready.map((r) => `NN ${r.nn} ${r.identity}`).join(", ")}`);
+          continue;
+        }
+        // An answer can take a while: don't start rebooting after the window has closed.
+        if (!options.ignoreWindow && !inWindow(options.window, now())) {
+          runs.forEach(record);
+          return {
+            devices: all,
+            stoppedAt: wave,
+            stopReason: `the ${options.window} window closed while wave ${wave} waited for an answer`,
+          };
+        }
+      }
+
+      // ── Download, right before the reboot ──────────────────────────────
+      const toDownload = ready.filter((run) => run.needsDownload);
+      if (toDownload.length) {
+        log(`Wave ${wave}: downloading on ${toDownload.length} devices from ${options.channel}`);
+        const byHost = new Map(members.map((d) => [d.host, d]));
+        const outcomes = await pool(toDownload, options.workers, (run) =>
+          downloadNow(byHost.get(run.host) as PlannedDevice, run, login, options),
+        );
+        for (const run of toDownload) {
+          if (run.state === "ready") continue;
+          log(
+            `  ${run.state.padEnd(17)} NN ${String(run.nn).padEnd(5)} ${run.host.padEnd(15)} ${run.identity} — ${[...run.problems, ...run.notes].join("; ")}`,
+          );
+        }
+        // Many failed downloads (not "no room", but errors) say more about MikroTik's update
+        // server or the path than the devices: stop, as for unreachable devices in preflight.
+        const errors = outcomes.filter((outcome) => outcome === "error").length;
+        if (errors > Math.max(options.maxPreflightFailed * toDownload.length, 0)) {
+          runs.forEach(record);
+          return {
+            devices: all,
+            stoppedAt: wave,
+            stopReason: `${errors} of ${toDownload.length} downloads in wave ${wave} failed: check MikroTik's update server and the path to it (--max-preflight-failed to allow more)`,
+          };
+        }
+      }
+      if (options.shouldStop?.()) {
+        runs.forEach(record);
+        return {
+          devices: all,
+          stoppedAt: wave,
+          stopReason: `stopped (Ctrl-C) before rebooting wave ${wave}`,
+        };
+      }
+      // Downloads can take a couple of minutes: don't start rebooting after the window has closed.
       if (!options.ignoreWindow && !inWindow(options.window, now())) {
         runs.forEach(record);
         return {
           devices: all,
           stoppedAt: wave,
-          stopReason: `the ${options.window} window closed while wave ${wave} waited for an answer`,
+          stopReason: `the ${options.window} window closed before wave ${wave} was rebooted`,
         };
       }
-    }
+      const going = ready.filter((run) => run.state === "ready");
+      if (going.length === 0) {
+        runs.forEach(record);
+        continue;
+      }
 
-    log(`Wave ${wave}: rebooting ${ready.length} devices`);
-    await Promise.all(ready.map((run) => rebootAndVerify(run, login, options)));
-    if (ready.some((run) => run.state === "upgraded" && run.downstream?.answeredBefore.length)) {
-      log(`Wave ${wave}: back; waiting for the routers it cut off to answer again`);
-      await Promise.all(ready.map((run) => awaitDownstream(run, options)));
-    }
-    runs.forEach(record);
-    for (const run of ready) {
-      log(
-        `  ${run.state.padEnd(17)} NN ${String(run.nn).padEnd(5)} ${run.host.padEnd(15)} ${run.identity}${
-          run.state === "upgraded"
-            ? ` — back after ${run.backAfterSec}s${run.address ? ` at ${run.address}` : ""}, healthy after ${run.settledAfterSec}s${
-                run.internet?.some((c) => c.after)
-                  ? `, ${describeInternet(
-                      run.internet.filter((c) => c.after !== undefined),
-                      "after",
-                    )}`
-                  : ""
-              }${
-                run.downstream?.backAfterSec !== undefined
-                  ? `, the ${run.downstream.answeredBefore.length} routers it cut off answer again ${run.downstream.backAfterSec}s after that`
-                  : ""
-              }`
-            : run.state === "not-rebooted"
-              ? ` — ${run.notes.at(-1)}`
-              : ` — ${run.problems.join("; ")}`
-        }`,
-      );
-      if (run.warnings?.length) log(`    WARNING: ${run.warnings.join("; ")}`);
-    }
-    const failed = ready.filter((r) => r.state === "failed");
-    if (failed.length > 0) {
-      return {
-        devices: all,
-        stoppedAt: wave,
-        stopReason: `${failed.length} device(s) in wave ${wave} didn't come back healthy: ${failed.map((r) => r.host).join(", ")}`,
-      };
-    }
-    // After an attended reboot, give what the checks can't see (routerless nodes, members'
-    // routers) a moment before the next wave. Ctrl-C ends the wait and the run.
-    const gapSec = options.attendedGapSec ?? DEFAULT_ATTENDED_GAP_SEC;
-    const isLast = waveIndex === waves.length - 1;
-    if (attended && !isLast && gapSec > 0 && ready.some((r) => r.state === "upgraded")) {
-      log(`Wave ${wave}: waiting ${gapSec}s before the next wave (--attended-gap)`);
-      for (let left = gapSec * 1000; left > 0; left -= 5_000) {
-        if (options.shouldStop?.()) {
-          return {
-            devices: all,
-            stoppedAt: waves[waveIndex + 1],
-            stopReason: `stopped (Ctrl-C) after wave ${wave}, before wave ${waves[waveIndex + 1]}`,
-          };
+      log(`Wave ${wave}: rebooting ${going.length} devices`);
+      await Promise.all(going.map((run) => rebootAndVerify(run, login, options)));
+      if (going.some((run) => run.state === "upgraded" && run.downstream?.answeredBefore.length)) {
+        log(`Wave ${wave}: back; waiting for the routers it cut off to answer again`);
+        await Promise.all(going.map((run) => awaitDownstream(run, options)));
+      }
+      runs.forEach(record);
+      for (const run of going) {
+        log(
+          `  ${run.state.padEnd(17)} NN ${String(run.nn).padEnd(5)} ${run.host.padEnd(15)} ${run.identity}${
+            run.state === "upgraded"
+              ? ` — back after ${run.backAfterSec}s${run.address ? ` at ${run.address}` : ""}, healthy after ${run.settledAfterSec}s${
+                  run.internet?.some((c) => c.after)
+                    ? `, ${describeInternet(
+                        run.internet.filter((c) => c.after !== undefined),
+                        "after",
+                      )}`
+                    : ""
+                }${
+                  run.downstream?.backAfterSec !== undefined
+                    ? `, the ${run.downstream.answeredBefore.length} routers it cut off answer again ${run.downstream.backAfterSec}s after that`
+                    : ""
+                }`
+              : run.state === "not-rebooted"
+                ? ` — ${run.notes.at(-1)}`
+                : ` — ${run.problems.join("; ")}`
+          }`,
+        );
+        if (run.warnings?.length) log(`    WARNING: ${run.warnings.join("; ")}`);
+      }
+      const failed = going.filter((r) => r.state === "failed");
+      if (failed.length > 0) {
+        return {
+          devices: all,
+          stoppedAt: wave,
+          stopReason: `${failed.length} device(s) in wave ${wave} didn't come back healthy: ${failed.map((r) => r.host).join(", ")}`,
+        };
+      }
+      // After an attended reboot, give what the checks can't see (routerless nodes, members'
+      // routers) a moment before the next wave. Ctrl-C ends the wait and the run.
+      const gapSec = options.attendedGapSec ?? DEFAULT_ATTENDED_GAP_SEC;
+      const isLast = waveIndex === waves.length - 1;
+      if (attended && !isLast && gapSec > 0 && going.some((r) => r.state === "upgraded")) {
+        log(`Wave ${wave}: waiting ${gapSec}s before the next wave (--attended-gap)`);
+        for (let left = gapSec * 1000; left > 0; left -= 5_000) {
+          if (options.shouldStop?.()) {
+            return {
+              devices: all,
+              stoppedAt: waves[waveIndex + 1],
+              stopReason: `stopped (Ctrl-C) after wave ${wave}, before wave ${waves[waveIndex + 1]}`,
+            };
+          }
+          await pause(Math.min(left, 5_000));
         }
-        await pause(Math.min(left, 5_000));
+      }
+    } finally {
+      if (options.reboot) {
+        const byHost = new Map(members.map((d) => [d.host, d]));
+        const before = new Map(runs.map((run) => [run.host, run.staged]));
+        await cancelLeftovers(runs, byHost, login, options, log);
+        // A second line for each device it touched: events.jsonl is a log, latest last.
+        for (const run of runs) if (before.get(run.host) && run.state !== "upgraded") record(run);
       }
     }
   }
@@ -1724,11 +1933,11 @@ Selection (at least one; all given filters must match):
 
 Options:
   --reboot                  actually reboot
-  --channel CHANNEL         the update channel the stager downloaded from: long-term (default) or
-                            stable. A download from any other channel isn't rebooted into
-  --window HH:MM-HH:MM      only start waves inside this local-time window (default 03:00-06:00)
+  --channel CHANNEL         the update channel to download from, right before each wave reboots:
+                            long-term (default) or stable. Another channel's download is replaced
+  --window HH:MM-HH:MM      only start waves inside this local-time window (default 03:00-06:00).
+                            Started before it, the run waits for it to open (at most 12 h)
   --ignore-window           start waves at any time
-  --wait-for-window         started before the window: wait for it to open (at most 12 h), then go
   --confirm                 ask before every wave (attended waves ask anyway, unless
                             --attended-continuous: y reboots, s skips the wave and carries on,
                             anything else stops)
@@ -1746,6 +1955,10 @@ Options:
   --allow-unproven-release WHY
                             outside the canary phase, reboot into releases no device has come back
                             healthy on yet (the version pin); WHY is logged and saved in results.json
+  --download-timeout N      seconds one device's download may take (default 600)
+  --ram-headroom-mib N      free RAM to keep after the download where the root is a RAM disk
+                            (default 32: the fleet's low-memory.reboot threshold)
+  --space-margin-kib N      free flash to leave after the download elsewhere (default 512)
   --binary-backup           also save and download a binary backup before rebooting (uses flash)
   --reboot-timeout N        seconds to wait for a device to come back (default 900)
   --settle-timeout N        seconds to wait for OSPF/interfaces/wireless to return (default 600)
@@ -1778,7 +1991,11 @@ async function main(): Promise<void> {
       channel: { type: "string", default: "long-term" },
       window: { type: "string", default: "03:00-06:00" },
       "ignore-window": { type: "boolean", default: false },
+      // The default now; still accepted so old command lines work.
       "wait-for-window": { type: "boolean", default: false },
+      "ram-headroom-mib": { type: "string", default: String(DEFAULT_RAM_HEADROOM / 1024 / 1024) },
+      "space-margin-kib": { type: "string", default: String(DEFAULT_SPACE_MARGIN / 1024) },
+      "download-timeout": { type: "string", default: String(DEFAULT_DOWNLOAD_TIMEOUT_SEC) },
       confirm: { type: "boolean", default: false },
       "attended-continuous": { type: "boolean", default: false },
       "attended-gap": { type: "string", default: String(DEFAULT_ATTENDED_GAP_SEC) },
@@ -1837,6 +2054,7 @@ async function main(): Promise<void> {
           gateDetail,
           `Run the canary night first: pnpm upgrade:fleet --plan ${path.basename(planPath)} --phase canary --reboot`,
           "Then check it: pnpm check:fleet-upgrade --phase canary",
+          `If someone else ran the canaries, their results are on their machine, not in ${DEFAULT_FLEET_DATA}: see "One operator per round" in upgrade/README.md. Don't override for that.`,
           'To reboot anyway, say why: --canary-override "reason"',
         ].join("\n"),
       );
@@ -1912,10 +2130,13 @@ async function main(): Promise<void> {
     wirelessRatio: float(args["wireless-ratio"]),
     stableSec: float(args["stable-min"]) * 60,
     knownMoves: loadKnownMoves(DEFAULT_FLEET_DATA),
-    stagingBlocks: loadStagingBlocks(DEFAULT_FLEET_DATA),
+    ramHeadroom: float(args["ram-headroom-mib"]) * 1024 * 1024,
+    spaceMargin: float(args["space-margin-kib"]) * 1024,
+    downloadTimeoutSec: float(args["download-timeout"]),
     window: args.window,
     ignoreWindow: args["ignore-window"],
-    waitForWindow: args["wait-for-window"],
+    // Started before the window: wait for it (the default; --ignore-window starts now).
+    waitForWindow: true,
     confirmAll: args.confirm,
     attendedContinuous: args["attended-continuous"],
     attendedGapSec: float(args["attended-gap"]),
@@ -1935,7 +2156,7 @@ async function main(): Promise<void> {
   // Ctrl-C: let the wave in progress finish (rebooted devices still need checking), start no more.
   const stopping = onCtrlC({
     stop: "Finishing this wave, then stopping. (Press Ctrl-C again to quit now; rebooted devices then go unchecked.)",
-    quit: "Quitting now. Run pnpm check:fleet-upgrade on this wave.",
+    quit: "Quitting now. Run pnpm check:fleet-upgrade on this wave, and cancel any download it left: pnpm stage:fleet-upgrade (this run's selection) --cancel",
   });
   const result = await runWaves(
     devices,
@@ -1974,6 +2195,13 @@ async function main(): Promise<void> {
     console.log(
       `\nLeft alone, RouterOS's own updater has a release downloaded (it installs on their next reboot): ${pendingHere.map((d) => `NN ${d.nn} ${d.host}`).join(", ")}`,
     );
+  }
+  const leftStaged = result.devices.filter((d) => d.staged && d.state !== "upgraded");
+  if (leftStaged.length) {
+    console.log(
+      `\nSTILL DOWNLOADED, NOT REBOOTED (installs on the next reboot, whatever causes it): ${leftStaged.map((d) => `NN ${d.nn} ${d.host}`).join(", ")}\nCancel: pnpm stage:fleet-upgrade --host ${leftStaged.map((d) => d.host).join(",")} --cancel`,
+    );
+    process.exitCode = 2;
   }
   const warned = result.devices.filter((d) => d.warnings?.length);
   if (warned.length) {

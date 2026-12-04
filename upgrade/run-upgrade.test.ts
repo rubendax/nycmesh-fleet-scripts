@@ -18,7 +18,6 @@ import {
   inWindow,
   internetPaths,
   loadKnownMoves,
-  loadStagingBlocks,
   lostPackages,
   minutesUntilWindow,
   missingFromBaseline,
@@ -443,6 +442,7 @@ describe("runWaves", () => {
 
   it("leaves out devices that fail preflight, and stops when too many do", async () => {
     const ok = await device(2, 1);
+    // Nothing downloaded yet: no longer a preflight failure, it downloads before the reboot.
     const unstaged = await device(3, 1, (f) => {
       f.updateDownloaded = null;
     });
@@ -460,15 +460,15 @@ describe("runWaves", () => {
     const states = Object.fromEntries(tolerant.devices.map((d) => [d.nn, d.state]));
     expect(states).toEqual({
       2: "upgraded",
-      3: "preflight-failed",
+      3: "upgraded",
       4: "preflight-failed",
       5: "already-upgraded",
     });
-    expect(tolerant.devices.find((d) => d.nn === 3)?.problems[0]).toMatch(/nothing downloaded/);
     expect(tolerant.devices.find((d) => d.nn === 4)?.problems[0]).toMatch(
       /package file is waiting to install: routeros-mipsbe-6\.49\.19\.npk/,
     );
-    expect(unstaged.fake.reboots + extra.fake.reboots + already.fake.reboots).toBe(0);
+    expect(unstaged.fake.reboots).toBe(1);
+    expect(extra.fake.reboots + already.fake.reboots).toBe(0);
   });
 
   it("leaves a device alone whose updater has an unpatched release downloaded, and carries on (NN4462, 2026-12-01)", async () => {
@@ -493,15 +493,18 @@ describe("runWaves", () => {
     expect(pending.fake.commands).not.toContain(UPGRADE_COMMANDS.exportV6);
   });
 
-  it("never reboots into a download from another channel than ours", async () => {
+  it("never reboots into a download from another channel than ours: replaces it first", async () => {
     const fromStable = await device(2, 1, (f) => {
       f.updateChannel = "stable";
+      f.updateDownloaded = "6.49.23"; // patched, but from stable: someone else's download
     });
     const result = await runWaves([fromStable.planned], login, options({ maxPreflightFailed: 0 }));
     expect(result.stopReason).toBeFalsy();
-    expect(result.devices[0].state).toBe("update-pending");
-    expect(result.devices[0].notes.join()).toMatch(/from the stable channel, not long-term/);
-    expect(fromStable.fake.reboots).toBe(0);
+    expect(result.devices[0].notes.join()).toMatch(
+      /from the stable channel, not long-term: replaced from long-term right before the reboot/,
+    );
+    expect(result.devices[0]).toMatchObject({ state: "upgraded", targetVersion: "6.49.23" });
+    expect(fromStable.fake.version).toBe("6.49.23 (long-term)");
   });
 
   it("reboots into whichever patched release the updater downloaded (7.24.6 from long-term)", async () => {
@@ -599,30 +602,205 @@ describe("runWaves", () => {
   });
 
   it("doesn't stop for devices that answer but aren't ready (canaries, 2026-12-03)", async () => {
-    const unstaged = await device(2, 1, (f) => {
+    // Nothing downloaded yet, and no room for a download on its RAM disk.
+    const noRoom = await device(2, 1, (f) => {
       f.updateDownloaded = null;
+      f.files.set("/flash", Buffer.alloc(0)); // a RAM-disk device: the download is held in RAM
+      f.dirs.add("/flash");
+      f.freeMemory = "30.0MiB";
     });
     const stray = await device(3, 1, (f) => {
       f.files.set("/routeros-mipsbe-6.49.19.npk", Buffer.alloc(5));
     });
     const ok = await device(4, 1);
-    const result = await runWaves(
-      [unstaged.planned, stray.planned, ok.planned],
-      login,
-      options({
-        stagingBlocks: new Map([
-          ["10.69.0.2", "staging run 20261202-214910 blocked it: not enough free memory"],
-        ]),
-      }),
-    );
+    const result = await runWaves([noRoom.planned, stray.planned, ok.planned], login, options());
     expect(result.stopReason).toBe("");
     const states = Object.fromEntries(result.devices.map((d) => [d.nn, d.state]));
     expect(states).toEqual({ 2: "preflight-failed", 3: "preflight-failed", 4: "upgraded" });
     expect(result.devices.some((d) => d.unreachable)).toBe(false);
-    expect(result.devices.find((d) => d.nn === 2)?.problems[0]).toBe(
-      "nothing downloaded to install; staging run 20261202-214910 blocked it: not enough free memory",
+    expect(result.devices.find((d) => d.nn === 2)?.problems[0]).toMatch(/^not enough free memory/);
+    expect(noRoom.fake.updateDownloaded).toBeNull(); // nothing downloaded to it
+    expect(noRoom.fake.reboots + stray.fake.reboots).toBe(0);
+  });
+
+  // ── Downloading right before the reboot ───────────────────────────────
+
+  const nothingDownloaded = (f: FakeRouterOs) => {
+    f.updateDownloaded = null;
+  };
+
+  it("downloads right before the reboot, from our channel, and installs it", async () => {
+    const a = await device(2, 1, nothingDownloaded);
+    const lines: string[] = [];
+    let downloadedAtReboot: string | null = "not seen";
+    const result = await runWaves(
+      [a.planned],
+      login,
+      options({
+        log: (line) => {
+          lines.push(line);
+          if (/rebooting/.test(line)) downloadedAtReboot = a.fake.updateDownloaded;
+        },
+      }),
     );
-    expect(unstaged.fake.reboots + stray.fake.reboots).toBe(0);
+    expect(result.stopReason).toBe("");
+    expect(result.devices[0]).toMatchObject({ state: "upgraded", targetVersion: "6.49.23" });
+    expect(result.devices[0].notes.join("\n")).toMatch(
+      /nothing downloaded yet: downloads from long-term right before the reboot[\s\S]*downloaded 6\.49\.23 from long-term/,
+    );
+    expect(downloadedAtReboot).toBe("6.49.23");
+    expect(a.fake.version).toBe("6.49.23 (long-term)");
+    expect(lines.findIndex((l) => /downloading on 1 devices/.test(l))).toBeLessThan(
+      lines.findIndex((l) => /rebooting 1 devices/.test(l)),
+    );
+  });
+
+  it("a dry run downloads nothing", async () => {
+    const a = await device(2, 1, nothingDownloaded);
+    const result = await runWaves([a.planned], login, options({ reboot: false }));
+    expect(result.devices[0].state).toBe("dry-run-ok");
+    expect(a.fake.updateDownloaded).toBeNull();
+    expect(a.fake.commands.filter((c) => /package update (download|set|check)/.test(c))).toEqual(
+      [],
+    );
+  });
+
+  it("downloads only after the prompt, and nothing on no", async () => {
+    const a = await device(2, 1, nothingDownloaded, "attended");
+    const result = await runWaves([a.planned], login, options({ ask: async () => "n" }));
+    expect(result.stopReason).toMatch(/not confirmed/);
+    expect(a.fake.updateDownloaded).toBeNull();
+    expect(a.fake.commands).not.toContain("/system package update download");
+  });
+
+  it("the version pin: an unproven release isn't downloaded, and the run carries on", async () => {
+    const a = await device(2, 1, nothingDownloaded);
+    const b = await device(3, 2, nothingDownloaded);
+    const result = await runWaves(
+      [a.planned, b.planned],
+      login,
+      options({ provenVersions: ["6.49.22"] }),
+    );
+    expect(result.stopReason).toBe("");
+    expect(result.devices.map((d) => d.state)).toEqual(["not-downloaded", "not-downloaded"]);
+    expect(result.devices[0].problems.join()).toMatch(
+      /long-term offers 6\.49\.23: hasn't come back healthy on any device yet \(proven: 6\.49\.22\); .*--allow-unproven-release; nothing downloaded/,
+    );
+    expect([a.fake.updateDownloaded, b.fake.updateDownloaded]).toEqual([null, null]);
+    expect([a.fake.reboots, b.fake.reboots]).toEqual([0, 0]);
+  });
+
+  it("stops when many downloads fail, leaving nothing downloaded and nothing rebooted", async () => {
+    const broken = (f: FakeRouterOs) => {
+      f.updateDownloaded = null;
+      f.downloadFails = true;
+    };
+    const a = await device(2, 1, broken);
+    const b = await device(3, 1, broken);
+    const result = await runWaves([a.planned, b.planned], login, options());
+    expect(result.stopReason).toMatch(
+      /2 of 2 downloads in wave 1 failed: check MikroTik's update server/,
+    );
+    expect([a.fake.updateDownloaded, b.fake.updateDownloaded]).toEqual([null, null]);
+    expect([a.fake.reboots, b.fake.reboots]).toEqual([0, 0]);
+    expect(result.devices.every((d) => !d.staged)).toBe(true);
+  });
+
+  it("cancels downloads on a wave that isn't rebooted: skipped at the prompt", async () => {
+    // Downloaded before this run (by the stager, say): a skip mustn't leave it to install later.
+    const a = await device(2, 1, () => {}, "attended");
+    const b = await device(3, 2, () => {}, "attended");
+    const answers = ["s", "y"];
+    const result = await runWaves(
+      [a.planned, b.planned],
+      login,
+      options({ attendedGapSec: 0, ask: async () => answers.shift() as string }),
+    );
+    expect(result.devices.map((d) => d.state)).toEqual(["skipped", "upgraded"]);
+    expect(a.fake.updateDownloaded).toBeNull();
+    expect(a.fake.reboots).toBe(0);
+    expect(result.devices[0]).toMatchObject({ staged: false });
+    expect(result.devices[0].notes).toContain("not rebooted: its download was cancelled");
+  });
+
+  it("Ctrl-C during the downloads: cancels them, reboots nothing", async () => {
+    const a = await device(2, 1, nothingDownloaded);
+    const b = await device(3, 1);
+    let stop = false;
+    const result = await runWaves(
+      [a.planned, b.planned],
+      login,
+      options({
+        shouldStop: () => stop,
+        log: (line) => {
+          if (/downloading on/.test(line)) stop = true;
+        },
+      }),
+    );
+    expect(result.stopReason).toMatch(/stopped \(Ctrl-C\) before rebooting wave 1/);
+    expect([a.fake.updateDownloaded, b.fake.updateDownloaded]).toEqual([null, null]);
+    expect([a.fake.reboots, b.fake.reboots]).toEqual([0, 0]);
+  });
+
+  it("doesn't reboot if the window closed during the downloads, and cancels them", async () => {
+    const a = await device(2, 1, nothingDownloaded);
+    let clock = new Date(2026, 10, 7, 5, 58);
+    const result = await runWaves(
+      [a.planned],
+      login,
+      options({
+        window: "03:00-06:00",
+        now: () => clock,
+        log: (line) => {
+          if (/downloading on/.test(line)) clock = new Date(2026, 10, 7, 6, 1);
+        },
+      }),
+    );
+    expect(result.stopReason).toMatch(/window closed before wave 1 was rebooted/);
+    expect(a.fake.updateDownloaded).toBeNull();
+    expect(a.fake.reboots).toBe(0);
+  });
+
+  it("cancels the download on a device it couldn't reach to reboot, once it answers again", async () => {
+    const a = await device(2, 1, nothingDownloaded);
+    const opts = options();
+    const realConnect = opts.connectTo as NonNullable<WaveOptions["connectTo"]>;
+    let rebooting = false;
+    const result = await runWaves([a.planned], login, {
+      ...opts,
+      // The tries to send the reboot fail; by the cleanup after the wave, it answers again.
+      connectTo: (host) => (rebooting ? { host: "127.0.0.1", port: 1 } : realConnect(host)),
+      log: (line) => {
+        if (/rebooting/.test(line)) rebooting = true;
+        if (/not-rebooted/.test(line)) rebooting = false;
+      },
+    });
+    expect(result.devices[0].state).toBe("not-rebooted");
+    expect(a.fake.reboots).toBe(0);
+    expect(a.fake.updateDownloaded).toBeNull();
+    expect(result.devices[0]).toMatchObject({ staged: false });
+  });
+
+  it("warns, with the command, when it can't cancel a download it leaves behind", async () => {
+    const a = await device(2, 1, nothingDownloaded);
+    const opts = options();
+    const realConnect = opts.connectTo as NonNullable<WaveOptions["connectTo"]>;
+    let rebooting = false;
+    const lines: string[] = [];
+    const result = await runWaves([a.planned], login, {
+      ...opts,
+      connectTo: (host) => (rebooting ? { host: "127.0.0.1", port: 1 } : realConnect(host)),
+      log: (line) => {
+        lines.push(line);
+        if (/rebooting/.test(line)) rebooting = true;
+      },
+    });
+    expect(result.devices[0]).toMatchObject({ state: "not-rebooted", staged: true });
+    expect(a.fake.updateDownloaded).toBe("6.49.23");
+    expect(result.devices[0].warnings?.join()).toMatch(
+      /its download couldn't be cancelled .*pnpm stage:fleet-upgrade --host 10\.69\.0\.2 --cancel/,
+    );
+    expect(lines.join("\n")).toMatch(/WARNING: NN 2 10\.69\.0\.2: not rebooted/);
   });
 
   it("won't start a wave outside the window", async () => {
@@ -1411,35 +1589,6 @@ describe("runWaves", () => {
       ]),
     );
     expect(loadKnownMoves(path.join(fleetData, "missing"))).toEqual(new Map());
-  });
-
-  it("remembers why the latest staging run didn't download to a device", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "fleet-"));
-    const run = (stamp: string, mode: string, rows: object[]) => {
-      mkdirSync(path.join(dir, `staging-${stamp}-${mode}`));
-      writeFileSync(
-        path.join(dir, `staging-${stamp}-${mode}`, "results.jsonl"),
-        `${rows.map((r) => JSON.stringify(r)).join("\n")}\n{"host":`,
-      );
-    };
-    const mem = "not enough free memory: 16.1 MiB free, about 44.0 MiB needed";
-    run("20261202-110000", "download", [
-      { host: "10.0.0.1", outcome: "blocked", problems: ["old"] },
-      { host: "10.0.0.2", outcome: "blocked", problems: ["fixed since"] },
-      { host: "10.0.0.3", outcome: "error", problems: ["connect ETIMEDOUT"] },
-    ]);
-    run("20261202-120000", "check", [
-      { host: "10.0.0.1", outcome: "blocked", problems: [mem] },
-      { host: "10.0.0.2", outcome: "ready", problems: [] },
-    ]);
-    // Removing uploads says nothing about the download.
-    run("20261202-130000", "remove-uploads", [{ host: "10.0.0.3", outcome: "removed" }]);
-    const blocks = loadStagingBlocks(dir);
-    expect(Object.fromEntries(blocks)).toEqual({
-      "10.0.0.1": `staging run 20261202-120000 blocked it: ${mem}`,
-      "10.0.0.3": "staging run 20261202-110000 couldn't stage it: connect ETIMEDOUT",
-    });
-    expect(loadStagingBlocks(path.join(dir, "missing")).size).toBe(0);
   });
 
   it("gates later nights on the canaries' recorded results", () => {
