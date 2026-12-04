@@ -6,7 +6,10 @@
  *
  * Per wave:
  * 1. Preflight, in parallel: the device is who the plan says, still needs the
- *    upgrade, and has no .npk file waiting to install. RouterOS's own updater:
+ *    upgrade, and has no .npk file waiting to install. Its log is saved (a
+ *    reboot clears it) and the compromise audit's critical checks run
+ *    (lib/compromise.ts): a device showing signs of compromise isn't
+ *    rebooted (compromise-signs), and the run carries on without it. RouterOS's own updater:
  *    a patched release already downloaded from our channel (--channel,
  *    default long-term) is used; with nothing downloaded (or another
  *    channel's download), the stager's own check (stage-packages.ts) must
@@ -112,6 +115,7 @@ import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
+import { criticalSigns, parseCompromiseInputs } from "../lib/compromise.ts";
 import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
 import { formatStamp, writeFileAtomic } from "../lib/files.ts";
 import { warnIfStale } from "../lib/freshness.ts";
@@ -378,6 +382,12 @@ export type DeviceState =
    */
   | "not-downloaded"
   /**
+   * The compromise audit's critical signs (the attackers' account, exploit log lines, Flagged):
+   * not rebooted. An upgrade doesn't remove an account, and a reboot would clear the log. Its log
+   * is saved; a person looks (pnpm audit:fleet --host).
+   */
+  | "compromise-signs"
+  /**
    * RouterOS's own updater has a release downloaded, which installs on the next
    * reboot: left alone, not rebooted. Not a failure (stage --cancel removes it).
    */
@@ -431,6 +441,8 @@ export interface DeviceRun {
   after?: Snapshot;
   /** Every package enabled before the reboot: each must come back enabled on the new version. */
   keeps?: string[];
+  /** Preflight's compromise check: the log is saved to `logFile` (a reboot clears it). */
+  audit?: { users: string[]; logLines: number; logFile: string; critical: string[] };
   /**
    * Healthy, but someone should look: a kept package that didn't come back
    * enabled, or a management address that moved.
@@ -958,6 +970,17 @@ export async function preflight(
     if (run.problems.length) return run;
 
     const base = path.join(options.outDir, `${device.nn ?? "x"}-${fileSafe(device.host)}`);
+    // The compromise audit's critical checks, right before the reboot that would clear the log.
+    // The log is kept either way. A device with signs of compromise isn't rebooted.
+    const audit = await auditBeforeReboot(session, `${base}.log`);
+    run.audit = audit;
+    if (audit.critical.length) {
+      run.state = "compromise-signs";
+      run.problems.push(
+        `SIGNS OF COMPROMISE, not rebooted (an upgrade doesn't remove them, and a reboot clears the log): ${audit.critical.join("; ")}. Log saved: ${audit.logFile}. Look at it: pnpm audit:fleet --host ${device.host}`,
+      );
+      return run;
+    }
     writeFileSync(`${base}.rsc`, await session.run("exportV6", EXPORT_TIMEOUT_SEC));
     if (options.reboot && options.binaryBackup) {
       const saved = await session.run("backup", EXPORT_TIMEOUT_SEC);
@@ -998,6 +1021,41 @@ export async function preflight(
   } finally {
     session?.close();
   }
+}
+
+// ── Compromise check, right before the reboot ────────────────────────────
+
+const AUDIT_TIMEOUT_SEC = 60;
+
+/**
+ * The compromise audit's critical checks (lib/compromise.ts, shared with audit/), with the same
+ * prints: users, the log, device-mode. Saves the whole log to `logFile` first. Throws if users or
+ * the log can't be read: then nothing would be kept, and nothing checked.
+ */
+async function auditBeforeReboot(
+  session: UpgradeSession,
+  logFile: string,
+): Promise<NonNullable<DeviceRun["audit"]>> {
+  const users = await session.run("users", AUDIT_TIMEOUT_SEC);
+  const log = await session.run("log", AUDIT_TIMEOUT_SEC);
+  for (const [what, output] of [
+    ["/user print", users],
+    ["/log print", log],
+  ]) {
+    if (looksLikeCommandError(output)) {
+      throw new Error(`couldn't read ${what} before the reboot: ${output.trim().slice(0, 120)}`);
+    }
+  }
+  writeFileSync(logFile, log);
+  // RouterOS 6 has no device-mode: its error just means "not flagged" (parseAudit: null).
+  const deviceMode = await session.run("deviceMode", PRINT_TIMEOUT_SEC).catch(() => "");
+  const parsed = parseCompromiseInputs({ users, log, deviceMode });
+  return {
+    users: parsed.users.map((u) => `${u.name} (${u.group})`),
+    logLines: parsed.logLines,
+    logFile,
+    critical: criticalSigns(parsed),
+  };
 }
 
 // ── Downloading, right before the reboot ─────────────────────────────────
@@ -2196,12 +2254,21 @@ async function main(): Promise<void> {
       `\nLeft alone, RouterOS's own updater has a release downloaded (it installs on their next reboot): ${pendingHere.map((d) => `NN ${d.nn} ${d.host}`).join(", ")}`,
     );
   }
+  const suspect = result.devices.filter((d) => d.state === "compromise-signs");
+  if (suspect.length) {
+    console.log("\nSIGNS OF COMPROMISE (not rebooted; their logs are saved; a person looks):");
+    for (const d of suspect) {
+      console.log(`  CRITICAL NN ${d.nn} ${d.host} ${d.identity}: ${d.audit?.critical.join("; ")}`);
+      console.log(`    log: ${d.audit?.logFile}; then: pnpm audit:fleet --host ${d.host}`);
+    }
+    process.exitCode = 3;
+  }
   const leftStaged = result.devices.filter((d) => d.staged && d.state !== "upgraded");
   if (leftStaged.length) {
     console.log(
       `\nSTILL DOWNLOADED, NOT REBOOTED (installs on the next reboot, whatever causes it): ${leftStaged.map((d) => `NN ${d.nn} ${d.host}`).join(", ")}\nCancel: pnpm stage:fleet-upgrade --host ${leftStaged.map((d) => d.host).join(",")} --cancel`,
     );
-    process.exitCode = 2;
+    process.exitCode = Math.max(Number(process.exitCode ?? 0), 2);
   }
   const warned = result.devices.filter((d) => d.warnings?.length);
   if (warned.length) {
@@ -2215,7 +2282,7 @@ async function main(): Promise<void> {
         `Details: ${outDir}/events.jsonl. Configs saved before each reboot: ${outDir}/*.rsc`,
       );
     }
-    process.exitCode = 2;
+    process.exitCode = Math.max(Number(process.exitCode ?? 0), 2);
   } else {
     console.log("\nAll selected waves done.");
   }

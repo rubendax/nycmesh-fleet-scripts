@@ -69,7 +69,6 @@ Run each command from the repo root. Each one is safe to paste on its own.
 
 ```bash
 pnpm survey:fleet          # full survey from THIS machine (records host keys; partial runs are ignored)
-pnpm audit:fleet           # before any reboot: device logs are in RAM and lost on reboot
 pnpm plan:fleet-upgrade    # check planner.json first
 ```
 
@@ -127,7 +126,7 @@ Started before the window (03:00–06:00), a run waits for it to open. To keep a
 
 ```bash
 pnpm check:fleet-upgrade --phase canary,automatic,attended
-pnpm audit:fleet
+pnpm audit:fleet               # optional: the full compromise audit (the runner did the critical checks)
 pnpm survey:fleet
 pnpm plan:fleet-upgrade        # anything left over is the manual list
 ```
@@ -306,7 +305,12 @@ into another channel's download. The summary lists which releases are waiting on
 For each wave, the runner:
 
 1. **Runs preflight.** It checks identity, that the device still needs the upgrade, and that no `.npk` file
-   is waiting to install. With nothing downloaded yet, the stager's check must find room for the download
+   is waiting to install. It saves the device's log (`<NN>-<host>.log` in the run's folder), since the reboot
+   clears it. It also runs the compromise audit's critical checks: the attackers' `ops` account, exploit or
+   attacker-address log lines, RouterOS 7's Flagged status. A device showing any of them is
+   `compromise-signs`. It isn't rebooted (an upgrade doesn't remove an account), and the summary lists it
+   under `SIGNS OF COMPROMISE`, exit code 3. The rest of the run carries on. If its users or log can't be
+   read, preflight fails. With nothing downloaded yet, the stager's check must find room for the download
    (RAM on RAM-disk devices). A patched release already downloaded from our channel (`--channel`, default
    `long-term`) is used, if it passes the version pin. It saves the config export, and `--binary-backup` also
    saves a binary backup. It then records a baseline: OSPF neighbours, running interfaces, wireless peers,

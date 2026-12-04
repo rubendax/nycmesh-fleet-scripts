@@ -623,6 +623,89 @@ describe("runWaves", () => {
     expect(noRoom.fake.reboots + stray.fake.reboots).toBe(0);
   });
 
+  // ── The compromise check, right before the reboot ──────────────────────
+
+  it("keeps each device's log before rebooting it", async () => {
+    const a = await device(2, 1);
+    const opts = options();
+    const result = await runWaves([a.planned], login, opts);
+    expect(result.devices[0]).toMatchObject({
+      state: "upgraded",
+      audit: { users: ["admin (full)"], logLines: 1, critical: [] },
+    });
+    const logFile = path.join(opts.outDir, "2-10.69.0.2.log");
+    expect(result.devices[0].audit?.logFile).toBe(logFile);
+    expect(readFileSync(logFile, "utf8")).toMatch(/user admin logged in/);
+    // Read before the reboot: the reboot clears it.
+    const commands = a.fake.commands;
+    expect(commands.indexOf(UPGRADE_COMMANDS.log)).toBeLessThan(
+      commands.indexOf(UPGRADE_COMMANDS.reboot),
+    );
+  });
+
+  it("won't reboot a device with signs of compromise, keeps its log, and carries on", async () => {
+    const rogue = await device(2, 1, (f) => {
+      f.updateDownloaded = null;
+      f.replies[UPGRADE_COMMANDS.users] =
+        ' 0   name=admin group=full address=""\n 1   name=ops group=full address=""\n';
+    });
+    const exploited = await device(3, 1, (f) => {
+      f.replies[UPGRADE_COMMANDS.log] =
+        " 01:12:40 system,error,critical login failure for user -2 from 10.0.0.9 via ssh\n";
+    });
+    const flagged = await device(4, 1, (f) => {
+      f.replies[UPGRADE_COMMANDS.deviceMode] = "    mode: enterprise\n flagged: yes\n";
+    });
+    const clean = await device(5, 1);
+    const opts = options({ maxPreflightFailed: 0 });
+    const result = await runWaves(
+      [rogue.planned, exploited.planned, flagged.planned, clean.planned],
+      login,
+      opts,
+    );
+    expect(result.stopReason).toBe("");
+    const states = Object.fromEntries(result.devices.map((d) => [d.nn, d.state]));
+    expect(states).toEqual({
+      2: "compromise-signs",
+      3: "compromise-signs",
+      4: "compromise-signs",
+      5: "upgraded",
+    });
+    const byNn = new Map(result.devices.map((d) => [d.nn, d]));
+    expect(byNn.get(2)?.problems[0]).toMatch(
+      /^SIGNS OF COMPROMISE, not rebooted .*user "ops" \(group full\): the account the attackers create.*pnpm audit:fleet --host 10\.69\.0\.2/,
+    );
+    expect(byNn.get(3)?.audit?.critical[0]).toMatch(/^log: .*login failure for user -2/);
+    expect(byNn.get(4)?.audit?.critical).toEqual([
+      "RouterOS reports the device as Flagged (signs of tampering)",
+    ]);
+    expect(readFileSync(path.join(opts.outDir, "3-10.69.0.3.log"), "utf8")).toMatch(/user -2/);
+    // Not rebooted, nothing downloaded to it, nothing changed on it.
+    for (const d of [rogue, exploited, flagged]) expect(d.fake.reboots).toBe(0);
+    expect(rogue.fake.updateDownloaded).toBeNull();
+    expect(rogue.fake.commands).not.toContain(UPGRADE_COMMANDS.exportV6);
+    // Not "unreachable": three of four doesn't stop the wave.
+    expect(result.devices.some((d) => d.unreachable)).toBe(false);
+  });
+
+  it("the dry run finds signs of compromise too", async () => {
+    const rogue = await device(2, 1, (f) => {
+      f.replies[UPGRADE_COMMANDS.users] = ' 0   name=ops group=full address=""\n';
+    });
+    const result = await runWaves([rogue.planned], login, options({ reboot: false }));
+    expect(result.devices[0].state).toBe("compromise-signs");
+  });
+
+  it("won't reboot a device whose users or log it can't read", async () => {
+    const a = await device(2, 1, (f) => {
+      f.replies[UPGRADE_COMMANDS.log] = "bad command name log (line 1 column 2)\n";
+    });
+    const result = await runWaves([a.planned], login, options());
+    expect(result.devices[0].state).toBe("preflight-failed");
+    expect(result.devices[0].problems[0]).toMatch(/couldn't read \/log print before the reboot/);
+    expect(a.fake.reboots).toBe(0);
+  });
+
   // ── Downloading right before the reboot ───────────────────────────────
 
   const nothingDownloaded = (f: FakeRouterOs) => {

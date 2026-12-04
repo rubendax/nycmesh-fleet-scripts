@@ -6,6 +6,9 @@
  * What it can send is the fixed list in UPGRADE_COMMANDS, by key:
  * - prints, for the before/after checks, and neighbour prints on nearby
  *   devices, to find one whose DHCP address changed;
+ * - the compromise audit's prints of users, the log and device-mode, so the
+ *   log is kept (a reboot clears it) and a device showing signs of
+ *   compromise isn't rebooted;
  * - `/ping` 1.1.1.1 and 8.8.8.8, three packets each, for the internet check;
  * - `/export terse hide-sensitive`, a config copy kept locally;
  * - `/system backup save` under one fixed name, only when asked for
@@ -51,6 +54,11 @@ export const UPGRADE_COMMANDS = {
   pingCloudflare: "/ping 1.1.1.1 count=3",
   pingGoogle: "/ping 8.8.8.8 count=3",
   exportV6: "/export terse hide-sensitive",
+  /** The compromise audit's critical checks (audit/audit-ssh.ts sends the same three prints). */
+  users: "/user print terse",
+  log: "/log print without-paging",
+  /** RouterOS 7 only; v6 answers with an error, which is fine. */
+  deviceMode: "/system device-mode print",
   backup: `/system backup save name=${BACKUP_NAME} dont-encrypt=yes`,
   reboot: "/system reboot",
 } as const;

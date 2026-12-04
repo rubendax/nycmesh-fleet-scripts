@@ -367,6 +367,9 @@ export class FakeRouterOs {
         (typeof this.addresses === "function" ? this.addresses() : this.addresses) ||
         ` 0   address=10.69.0.${/(\d+)/.exec(this.identity)?.[1] ?? 1}/16 network=10.69.0.0 interface=ether1\n`,
       "/ip neighbor print terse": () => this.neighbors.map((line, i) => ` ${i} ${line}\n`).join(""),
+      "/user print terse": () => ' 0   name=admin group=full address="" \n',
+      "/log print without-paging": () =>
+        " 03:00:01 system,info,account user admin logged in from 10.70.0.1 via ssh\n",
       "/export terse hide-sensitive": () =>
         `# fake export of ${this.identity}\n/system identity set name=${this.identity}\n`,
       "/system backup save name=pre-fleet-upgrade dont-encrypt=yes": () => {

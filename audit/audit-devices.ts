@@ -28,6 +28,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
+import { criticalSigns, isRogueUser, parseCompromiseInputs } from "../lib/compromise.ts";
 import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
 import { formatStamp, writeFileAtomic } from "../lib/files.ts";
 import { type InventoryDevice, loadInventory } from "../lib/inventory.ts";
@@ -38,9 +39,7 @@ import { type AuditCommand, type AuditSession, openAuditSession } from "./audit-
 const DEFAULT_FLEET_DATA = FLEET_DATA_DIR;
 const PRINT_TIMEOUT_SEC = 30;
 
-/** From CERT Polska's write-up. */
-export const ATTACKER_IPS = ["82.192.72.4", "103.102.31.18"];
-export const ROGUE_USERS = ["ops"];
+export { ATTACKER_IPS, ROGUE_USERS } from "../lib/compromise.ts";
 /**
  * Accounts our own tooling creates on most devices, with the group each must be
  * in. Matched on name and group, so an attacker reusing the name in another
@@ -50,7 +49,6 @@ export const SERVICE_ACCOUNTS: Record<string, string> = {
   oxidized: "oxidized-backup",
   "mesh-automation": "mesh-automation-admin",
 };
-const EXPLOIT_LOG = /login failure for user -2|added by ssh:-2@/i;
 
 // ── Raw data per device ───────────────────────────────────────────────────
 
@@ -77,23 +75,16 @@ export function parseAudit(
   raw: Partial<Record<AuditCommand, string>>,
 ): DeviceAudit {
   const resource = parseKeyValuePrint(raw.resource ?? "");
-  const log = (raw.log ?? "").split("\n").filter((line) => line.trim());
-  const deviceMode = parseKeyValuePrint(raw.deviceMode ?? "");
+  const signs = parseCompromiseInputs(raw);
   const btest = parseKeyValuePrint(raw.bandwidthServer ?? "");
   return {
     ...base,
     identity: parseKeyValuePrint(raw.identity ?? "").name ?? "",
     version: resource.version ?? "",
     ok: true,
-    users: parseTerse(raw.users ?? "").map((u) => ({
-      name: u.fields.name ?? "",
-      group: u.fields.group ?? "",
-      address: u.fields.address ?? "",
-    })),
-    suspiciousLog: log.filter(
-      (line) => EXPLOIT_LOG.test(line) || ATTACKER_IPS.some((ip) => line.includes(ip)),
-    ),
-    logLines: log.length,
+    users: signs.users,
+    suspiciousLog: signs.suspiciousLog,
+    logLines: signs.logLines,
     scheduler: parseExportAdds(raw.scheduler ?? "").map((s) => ({
       name: s.name ?? "",
       onEvent: s["on-event"] ?? "",
@@ -105,7 +96,7 @@ export function parseAudit(
         .digest("hex")
         .slice(0, 12),
     })),
-    flagged: "flagged" in deviceMode ? /^(yes|true)$/i.test(deviceMode.flagged) : null,
+    flagged: signs.flagged,
     openServices: parseTerse(raw.services ?? "")
       .filter(
         (s) =>
@@ -170,14 +161,10 @@ export function findIssues(
       );
       continue;
     }
+    for (const sign of criticalSigns(a)) add(a, "critical", sign);
     for (const user of a.users) {
-      if (ROGUE_USERS.includes(user.name.toLowerCase())) {
-        add(
-          a,
-          "critical",
-          `user "${user.name}" (group ${user.group}): the account the attackers create`,
-        );
-      } else if (Object.hasOwn(serviceAccounts, user.name)) {
+      if (isRogueUser(user.name)) continue; // critical, above
+      if (Object.hasOwn(serviceAccounts, user.name)) {
         const expected = serviceAccounts[user.name];
         if (user.group !== expected) {
           add(
@@ -190,9 +177,6 @@ export function findIssues(
         add(a, "review", `unknown user "${user.name}" (group ${user.group})`);
       }
     }
-    for (const line of a.suspiciousLog) add(a, "critical", `log: ${line.trim()}`);
-    if (a.flagged)
-      add(a, "critical", "RouterOS reports the device as Flagged (signs of tampering)");
     for (const s of a.scheduler) {
       const n = schedulerCount.get(`${s.name}\u0000${s.onEvent}`) ?? 0;
       if (n <= options.rareThreshold) {
