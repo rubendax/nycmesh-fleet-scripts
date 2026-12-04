@@ -62,6 +62,14 @@
  * device needs a person, what goes down with it and what preflight saw: y
  * reboots, s skips it (it stays on its old version; the next run asks
  * again), anything else stops the run. Without a terminal, it stops.
+ * --attended-continuous asks once, before the first wave, then lets attended
+ * devices go one after another without asking, except core nodes (exits,
+ * Supernodes, POPs) and devices on the runner's path, which still ask.
+ * Attended waves also check downstream: just before the reboot, which of the
+ * routers at the NNs it cuts off (worst case) accept a connection on port 22;
+ * after it's healthy, each of those must answer again within
+ * --downstream-timeout (default 600 s), or the device fails and the run stops.
+ * Then --attended-gap (default 60 s) passes before the next wave.
  * --reboot refuses to run unless FLEET_MGMT_NN matches the NN the plan was
  * made for (the plan's attended devices depend on where the runner is).
  * --reboot also refuses to reboot automatic or attended devices until every
@@ -75,6 +83,7 @@
  *   pnpm upgrade:fleet --phase canary --reboot
  *   pnpm upgrade:fleet --phase automatic --reboot
  *   pnpm upgrade:fleet --phase attended --reboot          # asks before each device
+ *   pnpm upgrade:fleet --phase attended --reboot --attended-continuous   # asks once
  */
 
 import {
@@ -85,6 +94,7 @@ import {
   readdirSync,
   writeFileSync,
 } from "node:fs";
+import { connect } from "node:net";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
@@ -118,7 +128,12 @@ import { checkRunnerLocation } from "./planner-config.ts";
 import { extraPackageNames } from "./stage-packages.ts";
 import { type UpgradeSession, openUpgradeSession } from "./upgrade-ssh.ts";
 import { type VersionPolicy, parseRosVersion, planVersionPolicy, upgradeNeed } from "./versions.ts";
-import type { PlannedDevice, UpgradePlan } from "./wave-planner.ts";
+import {
+  type PlannedDevice,
+  type UpgradePlan,
+  asksEvenWhenContinuous,
+  installsLabel,
+} from "./wave-planner.ts";
 
 const DEFAULT_FLEET_DATA = FLEET_DATA_DIR;
 const PRINT_TIMEOUT_SEC = 25;
@@ -389,6 +404,74 @@ export interface DeviceRun {
   rebootAt?: string;
   backAfterSec?: number;
   settledAfterSec?: number;
+  /** Attended devices: the routers its reboot cuts off, before and after. */
+  downstream?: DownstreamCheck;
+}
+
+/**
+ * The routers at the NNs an attended device's reboot cuts off (its outage, worst case), checked
+ * from the runner: each one that answered just before the reboot must answer again after it,
+ * before the run moves on. Answering is accepting a TCP connection on port 22 (no login): the
+ * runner reaches every router that way, and it means the router is up and routed again.
+ */
+export interface DownstreamCheck {
+  /** NNs the device's reboot cuts off (worst case), its own included. */
+  nns: number[];
+  /** The plan's routers at those NNs, the device itself left out. */
+  routers: string[];
+  /**
+   * NNs with no router in the plan to check (a routerless node, a router that isn't a
+   * MikroTik): nothing to wait for there.
+   */
+  unchecked: number[];
+  /** Answered just before the reboot: each must answer again. */
+  answeredBefore: string[];
+  /** Didn't answer before the reboot (two tries): noted, not required. */
+  silentBefore: string[];
+  /** After the reboot: those still not answering when the check gave up. */
+  missingAfter?: string[];
+  /** Seconds after the device itself was healthy that the last of them answered. */
+  backAfterSec?: number;
+}
+
+/**
+ * The routers to check for `device`'s downstream: every router in the plan (any phase, even
+ * already fixed ones) at an NN its reboot cuts off, worst case, other than the device itself.
+ */
+export function downstreamRouters(
+  device: PlannedDevice,
+  planDevices: PlannedDevice[],
+): Pick<DownstreamCheck, "nns" | "routers" | "unchecked"> {
+  const nns = [
+    ...new Set([...(device.outageNns ?? []), ...(device.outageNnsWorstCase ?? [])]),
+  ].sort((a, b) => a - b);
+  const wanted = new Set(nns);
+  const routers = new Set<string>();
+  const covered = new Set<number>();
+  // The device's own NN, when it's that node's router: its own health check covers it.
+  if (device.kind === "router" && device.nn !== null) covered.add(device.nn);
+  for (const d of planDevices) {
+    if (d.kind !== "router" || d.nn === null || !wanted.has(d.nn) || d.host === device.host)
+      continue;
+    routers.add(d.host);
+    covered.add(d.nn);
+  }
+  return {
+    nns,
+    routers: [...routers].sort(compareHosts),
+    unchecked: nns.filter((nn) => !covered.has(nn)),
+  };
+}
+
+/** 10.69.1.9 before 10.69.1.10. */
+function compareHosts(a: string, b: string): number {
+  const pa = a.split(".").map(Number);
+  const pb = b.split(".").map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff) return diff;
+  }
+  return a.localeCompare(b);
 }
 
 export interface RunnerOptions {
@@ -1126,6 +1209,136 @@ async function pool<T, R>(
   return results;
 }
 
+// ── Downstream: what an attended device's reboot cuts off ────────────────
+
+/** How long one "does it answer" try waits for a connection. */
+const PROBE_TIMEOUT_SEC = 5;
+
+/**
+ * Whether `host` accepts a TCP connection on its SSH port: no login, closed straight away. The
+ * fleet has no rate limit on new SSH connections (checked against the 2026-12-03 survey's
+ * exports), and the runner logs in to these routers anyway.
+ */
+export function answersOnSsh(host: string, options: RunnerOptions): Promise<boolean> {
+  const target = options.connectTo?.(host) ?? { host, port: 22 };
+  return new Promise((resolve) => {
+    const socket = connect({ host: target.host, port: target.port });
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), PROBE_TIMEOUT_SEC * 1000);
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+  });
+}
+
+/** Just before the reboot: which of the routers it cuts off answer now (two tries each). */
+async function downstreamBaseline(
+  device: PlannedDevice,
+  options: WaveOptions,
+): Promise<DownstreamCheck> {
+  const { nns, routers, unchecked } = downstreamRouters(device, options.planDevices ?? [device]);
+  const answered = new Set<string>();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const left = routers.filter((host) => !answered.has(host));
+    if (!left.length) break;
+    const ok = await pool(left, options.workers, (host) => answersOnSsh(host, options));
+    for (const [i, host] of left.entries()) if (ok[i]) answered.add(host);
+  }
+  return {
+    nns,
+    routers,
+    unchecked,
+    answeredBefore: routers.filter((host) => answered.has(host)),
+    silentBefore: routers.filter((host) => !answered.has(host)),
+  };
+}
+
+/** "NN 123 10.69.1.23" when the plan knows the host's NN. */
+function hostLabel(host: string, planDevices: PlannedDevice[] | undefined): string {
+  const nn = planDevices?.find((d) => d.host === host)?.nn;
+  return nn == null ? host : `NN ${nn} ${host}`;
+}
+
+/** One line: what the downstream check will wait for after the reboot. */
+export function describeDownstream(check: DownstreamCheck, planDevices?: PlannedDevice[]): string {
+  const parts = [
+    `routers it cuts off: ${check.answeredBefore.length} of ${check.routers.length} answer now${check.answeredBefore.length ? " and must answer again after the reboot" : ""}`,
+  ];
+  if (check.silentBefore.length) {
+    parts.push(
+      `not answering now, so not required: ${check.silentBefore.map((h) => hostLabel(h, planDevices)).join(", ")}`,
+    );
+  }
+  if (check.unchecked.length) {
+    parts.push(`NNs with no router to check: ${check.unchecked.join(", ")}`);
+  }
+  return parts.join("; ");
+}
+
+/**
+ * After the device itself is back healthy: wait for every router that answered before the
+ * reboot to answer again (any one answer will do: a flaky link isn't a failure). One still
+ * silent at --downstream-timeout fails the device, which stops the run.
+ */
+async function awaitDownstream(run: DeviceRun, options: WaveOptions): Promise<void> {
+  const check = run.downstream;
+  if (!check || run.state !== "upgraded" || check.answeredBefore.length === 0) return;
+  const timeoutSec = options.downstreamTimeoutSec ?? DEFAULT_DOWNSTREAM_TIMEOUT_SEC;
+  const start = Date.now();
+  let missing = check.answeredBefore;
+  for (;;) {
+    const ok = await pool(missing, options.workers, (host) => answersOnSsh(host, options));
+    missing = missing.filter((_, i) => !ok[i]);
+    if (!missing.length || (Date.now() - start) / 1000 >= timeoutSec) break;
+    await sleep(options.pollSec);
+  }
+  if (missing.length) {
+    check.missingAfter = missing;
+    run.state = "failed";
+    run.problems.push(
+      `upgraded and healthy itself, but ${missing.length} of the ${check.answeredBefore.length} routers it cut off didn't answer again within ${timeoutSec}s: ${missing.map((h) => hostLabel(h, options.planDevices)).join(", ")}`,
+    );
+    return;
+  }
+  check.backAfterSec = Math.round((Date.now() - start) / 1000);
+}
+
+export const DEFAULT_DOWNSTREAM_TIMEOUT_SEC = 600;
+export const DEFAULT_ATTENDED_GAP_SEC = 60;
+
+/**
+ * With --attended-continuous, asked once before the first wave: the attended devices in this
+ * run, in order, and which of them will still ask first.
+ */
+export function continuousQuestion(devices: PlannedDevice[], options: WaveOptions): string {
+  const attended = devices.filter((d) => d.phase === "attended");
+  const gap = options.attendedGapSec ?? DEFAULT_ATTENDED_GAP_SEC;
+  const timeout = options.downstreamTimeoutSec ?? DEFAULT_DOWNSTREAM_TIMEOUT_SEC;
+  const lines = [
+    "\nAttended devices in this run, one at a time, in this order (--attended-continuous):",
+  ];
+  for (const d of attended) {
+    lines.push(
+      `  wave ${d.wave}  NN ${d.nn ?? "?"} ${d.identity} ${d.host}: ${installsLabel(d)} installs lose internet while it reboots; ${
+        asksEvenWhenContinuous(d)
+          ? `ASKS FIRST (${d.attendedBecause ? "core node or on the runner's path" : "the plan doesn't record why it's attended: re-plan"})`
+          : "goes on its own"
+      }`,
+    );
+  }
+  lines.push(
+    `Each goes only once the one before it is back healthy, every router it cut off that answered before answers again (up to ${timeout}s), and ${gap}s more have passed. The run stops at the first that doesn't come back.`,
+    `Reboot the ones marked "goes on its own" without asking each time? [y]es / [N]o, stop here: `,
+  );
+  return lines.join("\n");
+}
+
 // ── Waves ─────────────────────────────────────────────────────────────────
 
 export interface WaveOptions extends RunnerOptions {
@@ -1133,8 +1346,20 @@ export interface WaveOptions extends RunnerOptions {
   ignoreWindow: boolean;
   /** Before the first wave, wait for the window to open instead of stopping. */
   waitForWindow?: boolean;
-  /** Ask before every wave; attended waves always ask. */
+  /** Ask before every wave; attended waves ask unless attendedContinuous lets them go. */
   confirmAll: boolean;
+  /**
+   * --attended-continuous: one go-ahead before the first wave, then attended devices go one
+   * after another without asking, except those asksEvenWhenContinuous (core nodes, the runner's
+   * path), which still ask.
+   */
+  attendedContinuous?: boolean;
+  /** After an attended wave is back (downstream included), wait this long before the next wave (default 60). */
+  attendedGapSec?: number;
+  /** After an attended device is healthy, how long the routers it cut off may take to answer again (default 600). */
+  downstreamTimeoutSec?: number;
+  /** Every device in the plan, to find the routers at each NN. Default: the attended device alone. */
+  planDevices?: PlannedDevice[];
   maxPreflightFailed: number;
   workers: number;
   /** Checked before each wave: Ctrl-C. */
@@ -1166,8 +1391,32 @@ export async function runWaves(
   /** Hosts skipped in this run: at the prompt, or left alone with an update pending. */
   const skipped = new Set<string>();
   const waves = [...new Set(devices.map((d) => d.wave as number))].sort((a, b) => a - b);
+  const pause = options.sleepMs ?? ((ms: number) => sleep(ms / 1000));
+  const ask = options.ask ?? askAtTerminal;
 
-  for (const wave of waves) {
+  // --attended-continuous: one go-ahead for the whole run, from a person at the terminal.
+  const continuous = Boolean(options.attendedContinuous) && !options.confirmAll;
+  if (options.reboot && continuous) {
+    const attendedHere = devices.filter((d) => d.phase === "attended");
+    if (attendedHere.some((d) => !d.attendedBecause)) {
+      log(
+        "NOTE: this plan doesn't record why devices are attended (it's older than --attended-continuous), so every attended device still asks first. Re-plan to run them continuously.",
+      );
+    }
+    if (attendedHere.some((d) => !asksEvenWhenContinuous(d))) {
+      const answer = (await ask(continuousQuestion(devices, options))).trim().toLowerCase();
+      if (answer !== "y" && answer !== "yes") {
+        return {
+          devices: all,
+          stoppedAt: waves[0] ?? null,
+          stopReason: "the continuous attended run wasn't confirmed",
+        };
+      }
+      log("Confirmed: attended devices that don't need a person go without asking.");
+    }
+  }
+
+  for (const [waveIndex, wave] of waves.entries()) {
     const members = devices.filter((d) => d.wave === wave);
     const attended = members.some((d) => d.phase === "attended");
     if (options.shouldStop?.()) {
@@ -1192,7 +1441,6 @@ export async function runWaves(
       log(
         `Waiting for the ${options.window} window (about ${minutes} min, until ${opens.toTimeString().slice(0, 5)}). Ctrl-C to stop.`,
       );
-      const pause = options.sleepMs ?? ((ms: number) => sleep(ms / 1000));
       while (!inWindow(options.window, now())) {
         if (options.shouldStop?.()) {
           return {
@@ -1239,6 +1487,19 @@ export async function runWaves(
       };
     }
 
+    // Attended: which routers it cuts off answer now. They must answer again before the run
+    // moves on. Taken in a dry run too, so the person sees it before the night.
+    if (attended) {
+      const byHost = new Map(members.map((d) => [d.host, d]));
+      for (const run of ready) {
+        const planned = byHost.get(run.host) as PlannedDevice;
+        run.downstream = await downstreamBaseline(planned, options);
+        const line = describeDownstream(run.downstream, options.planDevices);
+        run.notes.push(line);
+        log(`  NN ${run.nn ?? "?"} ${run.identity}: ${line}`);
+      }
+    }
+
     if (options.reboot && options.shouldStop?.()) {
       runs.forEach(record);
       return {
@@ -1257,8 +1518,14 @@ export async function runWaves(
       continue;
     }
 
-    if (attended || options.confirmAll) {
-      const ask = options.ask ?? askAtTerminal;
+    const asks =
+      options.confirmAll || (attended && (!continuous || members.some(asksEvenWhenContinuous)));
+    if (attended && !asks) {
+      log(
+        `Wave ${wave}: attended, going without asking (--attended-continuous, confirmed at the start)`,
+      );
+    }
+    if (asks) {
       const byHost = new Map(members.map((d) => [d.host, d]));
       const answer = parseAnswer(
         await ask(
@@ -1296,6 +1563,10 @@ export async function runWaves(
 
     log(`Wave ${wave}: rebooting ${ready.length} devices`);
     await Promise.all(ready.map((run) => rebootAndVerify(run, login, options)));
+    if (ready.some((run) => run.state === "upgraded" && run.downstream?.answeredBefore.length)) {
+      log(`Wave ${wave}: back; waiting for the routers it cut off to answer again`);
+      await Promise.all(ready.map((run) => awaitDownstream(run, options)));
+    }
     runs.forEach(record);
     for (const run of ready) {
       log(
@@ -1307,6 +1578,10 @@ export async function runWaves(
                       run.internet.filter((c) => c.after !== undefined),
                       "after",
                     )}`
+                  : ""
+              }${
+                run.downstream?.backAfterSec !== undefined
+                  ? `, the ${run.downstream.answeredBefore.length} routers it cut off answer again ${run.downstream.backAfterSec}s after that`
                   : ""
               }`
             : run.state === "not-rebooted"
@@ -1323,6 +1598,23 @@ export async function runWaves(
         stoppedAt: wave,
         stopReason: `${failed.length} device(s) in wave ${wave} didn't come back healthy: ${failed.map((r) => r.host).join(", ")}`,
       };
+    }
+    // After an attended reboot, give what the checks can't see (routerless nodes, members'
+    // routers) a moment before the next wave. Ctrl-C ends the wait and the run.
+    const gapSec = options.attendedGapSec ?? DEFAULT_ATTENDED_GAP_SEC;
+    const isLast = waveIndex === waves.length - 1;
+    if (attended && !isLast && gapSec > 0 && ready.some((r) => r.state === "upgraded")) {
+      log(`Wave ${wave}: waiting ${gapSec}s before the next wave (--attended-gap)`);
+      for (let left = gapSec * 1000; left > 0; left -= 5_000) {
+        if (options.shouldStop?.()) {
+          return {
+            devices: all,
+            stoppedAt: waves[waveIndex + 1],
+            stopReason: `stopped (Ctrl-C) after wave ${wave}, before wave ${waves[waveIndex + 1]}`,
+          };
+        }
+        await pause(Math.min(left, 5_000));
+      }
     }
   }
   return { devices: all, stoppedAt: null, stopReason: "" };
@@ -1437,8 +1729,18 @@ Options:
   --window HH:MM-HH:MM      only start waves inside this local-time window (default 03:00-06:00)
   --ignore-window           start waves at any time
   --wait-for-window         started before the window: wait for it to open (at most 12 h), then go
-  --confirm                 ask before every wave (attended waves always ask: y reboots, s skips
-                            the wave and carries on, anything else stops)
+  --confirm                 ask before every wave (attended waves ask anyway, unless
+                            --attended-continuous: y reboots, s skips the wave and carries on,
+                            anything else stops)
+  --attended-continuous     attended devices go one after another without asking, after one
+                            go-ahead at the start. Core nodes (exits, Supernodes, POPs) and devices
+                            on the runner's path still ask. Needs a plan made since this option
+                            existed; with an older one, every attended device asks
+  --attended-gap N          seconds to wait after an attended wave is back before the next wave
+                            (default 60)
+  --downstream-timeout N    after an attended device is healthy, seconds for the routers its reboot
+                            cut off (those that answered before it) to answer again; one that
+                            doesn't fails the device and stops the run (default 600)
   --canary-override WHY     reboot automatic/attended devices even though the plan's canaries aren't
                             all recorded healthy; WHY is logged and saved in results.json
   --allow-unproven-release WHY
@@ -1478,6 +1780,9 @@ async function main(): Promise<void> {
       "ignore-window": { type: "boolean", default: false },
       "wait-for-window": { type: "boolean", default: false },
       confirm: { type: "boolean", default: false },
+      "attended-continuous": { type: "boolean", default: false },
+      "attended-gap": { type: "string", default: String(DEFAULT_ATTENDED_GAP_SEC) },
+      "downstream-timeout": { type: "string", default: String(DEFAULT_DOWNSTREAM_TIMEOUT_SEC) },
       "canary-override": { type: "string" },
       "allow-unproven-release": { type: "string" },
       "binary-backup": { type: "boolean", default: false },
@@ -1612,6 +1917,10 @@ async function main(): Promise<void> {
     ignoreWindow: args["ignore-window"],
     waitForWindow: args["wait-for-window"],
     confirmAll: args.confirm,
+    attendedContinuous: args["attended-continuous"],
+    attendedGapSec: float(args["attended-gap"]),
+    downstreamTimeoutSec: float(args["downstream-timeout"]),
+    planDevices: plan.devices,
     maxPreflightFailed: float(args["max-preflight-failed"]),
     workers: Math.max(1, Number.parseInt(args.workers, 10) || 16),
   };

@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { type Server, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -12,6 +13,7 @@ import {
   type WirelessPeer,
   checkCanaryGate,
   describeBaseline,
+  downstreamRouters,
   findersFor,
   inWindow,
   internetPaths,
@@ -771,6 +773,307 @@ describe("runWaves", () => {
     );
     expect(result.stopReason).toMatch(/window closed while wave 1 waited for an answer/);
     expect(a.fake.reboots).toBe(0);
+  });
+
+  // ── --attended-continuous and the downstream check ──────────────────────
+
+  /** A router downstream of a hub: something listening, as its SSH port would. */
+  async function downstreamRouter(): Promise<{ port: number; server: Server }> {
+    const server = createServer((socket) => socket.destroy());
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    servers.push(server);
+    return { port: (server.address() as { port: number }).port, server };
+  }
+  let servers: Server[] = [];
+  afterEach(() => {
+    for (const server of servers) server.close();
+    servers = [];
+  });
+
+  /** options() plus downstream routers at their plan addresses; `down` hosts refuse connections. */
+  function withDownstream(
+    extra: Record<string, number>,
+    down: Set<string>,
+    overrides: Partial<WaveOptions> = {},
+  ): WaveOptions {
+    const base = options(overrides);
+    const real = base.connectTo as NonNullable<WaveOptions["connectTo"]>;
+    return {
+      ...base,
+      connectTo: (host) =>
+        host in extra ? { host: "127.0.0.1", port: down.has(host) ? 1 : extra[host] } : real(host),
+    };
+  }
+
+  const routerAt = (nn: number, host: string) =>
+    ({ host, nn, kind: "router", phase: "skip" }) as PlannedDevice;
+
+  it("finds the routers to check downstream: worst case included, the device itself left out", () => {
+    const hub = {
+      host: "10.69.0.2",
+      nn: 2,
+      kind: "router",
+      outageNns: [2, 3],
+      outageNnsWorstCase: [2, 3, 4, 9],
+    } as PlannedDevice;
+    const plan = [
+      hub,
+      routerAt(2, "10.69.20.2"), // a second router at the hub's NN
+      routerAt(3, "10.69.0.3"),
+      routerAt(4, "10.69.0.4"),
+      { host: "10.70.4.10", nn: 4, kind: "neighbor" } as PlannedDevice, // a radio: not checked
+      routerAt(5, "10.69.0.5"), // not cut off
+    ];
+    expect(downstreamRouters(hub, plan)).toEqual({
+      nns: [2, 3, 4, 9],
+      routers: ["10.69.0.3", "10.69.0.4", "10.69.20.2"],
+      unchecked: [9], // a routerless node: nothing to wait for
+    });
+    // A radio at NN 2: its own router is downstream of it.
+    const radio = { ...hub, host: "10.70.2.10", kind: "neighbor" } as PlannedDevice;
+    expect(downstreamRouters(radio, [radio, routerAt(2, "10.69.0.2")]).routers).toEqual([
+      "10.69.0.2",
+    ]);
+  });
+
+  it("waits for the routers it cut off to answer again before going on", async () => {
+    const hub = await device(2, 1, () => {}, "attended");
+    const next = await device(5, 2, () => {}, "attended");
+    const r3 = await downstreamRouter();
+    Object.assign(hub.planned, { kind: "router", outageNns: [2, 3], attendedBecause: ["outage"] });
+    Object.assign(next.planned, { kind: "router", outageNns: [5], attendedBecause: ["outage"] });
+    const down = new Set<string>();
+    const lines: string[] = [];
+    const opts = withDownstream({ "10.69.0.3": r3.port }, down, {
+      planDevices: [hub.planned, next.planned, routerAt(3, "10.69.0.3")],
+      attendedContinuous: true,
+      attendedGapSec: 0,
+      ask: async () => "y",
+      log: (line) => {
+        lines.push(line);
+        // NN 3 drops while the hub reboots, and is back a moment after the hub is.
+        if (/Wave 1: rebooting/.test(line)) down.add("10.69.0.3");
+        if (/Wave 1: back; waiting/.test(line)) setTimeout(() => down.delete("10.69.0.3"), 300);
+      },
+    });
+    const result = await runWaves([hub.planned, next.planned], login, opts);
+    expect(result.stopReason).toBe("");
+    expect(result.devices[0]).toMatchObject({
+      state: "upgraded",
+      downstream: { routers: ["10.69.0.3"], answeredBefore: ["10.69.0.3"], silentBefore: [] },
+    });
+    expect(result.devices[0].downstream?.backAfterSec).toBeGreaterThanOrEqual(0);
+    expect(lines.join("\n")).toMatch(
+      /routers it cuts off: 1 of 1 answer now and must answer again/,
+    );
+    expect(next.fake.reboots).toBe(1);
+  });
+
+  it("fails the device and stops when a router it cut off doesn't answer again", async () => {
+    const hub = await device(2, 1, () => {}, "attended");
+    const next = await device(5, 2, () => {}, "attended");
+    const r3 = await downstreamRouter();
+    const r4 = await downstreamRouter();
+    Object.assign(hub.planned, {
+      kind: "router",
+      outageNns: [2, 3],
+      outageNnsWorstCase: [2, 3, 4],
+      attendedBecause: ["outage"],
+    });
+    const down = new Set<string>();
+    const opts = withDownstream({ "10.69.0.3": r3.port, "10.69.0.4": r4.port }, down, {
+      planDevices: [hub.planned, next.planned, routerAt(3, "10.69.0.3"), routerAt(4, "10.69.0.4")],
+      downstreamTimeoutSec: 0.5,
+      ask: async () => "y",
+      log: (line) => {
+        if (/Wave 1: rebooting/.test(line)) down.add("10.69.0.4"); // and never comes back
+      },
+    });
+    const result = await runWaves([hub.planned, next.planned], login, opts);
+    expect(result.stoppedAt).toBe(1);
+    expect(result.devices[0].state).toBe("failed");
+    expect(result.devices[0].problems[0]).toMatch(
+      /upgraded and healthy itself, but 1 of the 2 routers it cut off didn't answer again within 0\.5s: NN 4 10\.69\.0\.4/,
+    );
+    expect(result.devices[0].downstream?.missingAfter).toEqual(["10.69.0.4"]);
+    // The device itself did upgrade; the next one wasn't touched.
+    expect(hub.fake.version).toBe("6.49.23 (long-term)");
+    expect(next.fake.reboots).toBe(0);
+  });
+
+  it("doesn't require a router that wasn't answering before the reboot", async () => {
+    const hub = await device(2, 1, () => {}, "attended");
+    const r3 = await downstreamRouter();
+    Object.assign(hub.planned, {
+      kind: "router",
+      outageNns: [2, 3, 4],
+      attendedBecause: ["outage"],
+    });
+    const opts = withDownstream({ "10.69.0.3": r3.port, "10.69.0.4": 0 }, new Set(["10.69.0.4"]), {
+      planDevices: [hub.planned, routerAt(3, "10.69.0.3"), routerAt(4, "10.69.0.4")],
+      downstreamTimeoutSec: 0.5,
+      ask: async () => "y",
+    });
+    const result = await runWaves([hub.planned], login, opts);
+    expect(result.stopReason).toBe("");
+    expect(result.devices[0]).toMatchObject({
+      state: "upgraded",
+      downstream: { answeredBefore: ["10.69.0.3"], silentBefore: ["10.69.0.4"] },
+    });
+    expect(result.devices[0].notes.join("\n")).toMatch(
+      /not answering now, so not required: NN 4 10\.69\.0\.4/,
+    );
+  });
+
+  it("shows the downstream check in a dry run and at the prompt", async () => {
+    const hub = await device(2, 1, () => {}, "attended");
+    const r3 = await downstreamRouter();
+    Object.assign(hub.planned, { kind: "router", outageNns: [2, 3, 7], after: [] });
+    const planDevices = [hub.planned, routerAt(3, "10.69.0.3")];
+    const dry = await runWaves(
+      [hub.planned],
+      login,
+      withDownstream({ "10.69.0.3": r3.port }, new Set(), { reboot: false, planDevices }),
+    );
+    expect(dry.devices[0].state).toBe("dry-run-ok");
+    expect(dry.devices[0].notes.join("\n")).toMatch(
+      /routers it cuts off: 1 of 1 answer now and must answer again after the reboot; NNs with no router to check: 7/,
+    );
+    const questions: string[] = [];
+    await runWaves(
+      [hub.planned],
+      login,
+      withDownstream({ "10.69.0.3": r3.port }, new Set(), {
+        planDevices,
+        ask: async (q) => {
+          questions.push(q);
+          return "n";
+        },
+      }),
+    );
+    expect(questions[0]).toMatch(/routers it cuts off: 1 of 1 answer now/);
+    expect(hub.fake.reboots).toBe(0);
+  });
+
+  it("--attended-continuous: asks once, then goes on its own, except before core nodes and the runner's path", async () => {
+    const a = await device(2, 1, () => {}, "attended");
+    const core = await device(3, 2, () => {}, "attended");
+    const path_ = await device(4, 3, () => {}, "attended");
+    const b = await device(5, 4, () => {}, "attended");
+    Object.assign(a.planned, { attendedBecause: ["outage"], outageInstalls: 20 });
+    Object.assign(core.planned, { attendedBecause: ["core", "outage"] });
+    Object.assign(path_.planned, { attendedBecause: ["management-path"] });
+    Object.assign(b.planned, { attendedBecause: ["named"] });
+    const questions: string[] = [];
+    const pauses: number[] = [];
+    const result = await runWaves(
+      [a.planned, core.planned, path_.planned, b.planned],
+      login,
+      options({
+        attendedContinuous: true,
+        sleepMs: async (ms) => {
+          pauses.push(ms);
+        },
+        ask: async (q) => {
+          questions.push(q);
+          return "y";
+        },
+      }),
+    );
+    expect(result.stopReason).toBe("");
+    expect([a, core, path_, b].map((d) => d.fake.reboots)).toEqual([1, 1, 1, 1]);
+    // One go-ahead at the start, then a prompt only for the core node and the runner's path.
+    expect(questions).toHaveLength(3);
+    expect(questions[0]).toMatch(/Attended devices in this run, one at a time/);
+    expect(questions[0]).toMatch(
+      /wave 1 {2}NN 2 nycmesh-2-omni 10\.69\.0\.2: 20 installs .*goes on its own/,
+    );
+    expect(questions[0]).toMatch(
+      /wave 2 {2}NN 3 .*ASKS FIRST \(core node or on the runner's path\)/,
+    );
+    expect(questions[1]).toMatch(/^\nWave 2 \(attended\)/);
+    expect(questions[2]).toMatch(/^\nWave 3 \(attended\)/);
+    // The gap after each attended wave but the last: 60 s in 5 s steps, three times.
+    expect(pauses.reduce((sum, ms) => sum + ms, 0)).toBe(3 * 60_000);
+  });
+
+  it("--attended-continuous: nothing happens unless the go-ahead is given", async () => {
+    for (const answer of ["", "n", "s"]) {
+      const a = await device(2, 1, () => {}, "attended");
+      Object.assign(a.planned, { attendedBecause: ["outage"] });
+      const result = await runWaves(
+        [a.planned],
+        login,
+        options({ attendedContinuous: true, ask: async () => answer }),
+      );
+      expect(result.stopReason).toMatch(/continuous attended run wasn't confirmed/);
+      expect(a.fake.commands).toEqual([]);
+    }
+  });
+
+  it("--attended-continuous with a plan that doesn't record why: every attended device asks", async () => {
+    const a = await device(2, 1, () => {}, "attended");
+    const b = await device(3, 2, () => {}, "attended");
+    const questions: string[] = [];
+    const lines: string[] = [];
+    await runWaves(
+      [a.planned, b.planned],
+      login,
+      options({
+        attendedContinuous: true,
+        attendedGapSec: 0,
+        log: (line) => lines.push(line),
+        ask: async (q) => {
+          questions.push(q);
+          return "y";
+        },
+      }),
+    );
+    expect(lines.join("\n")).toMatch(/doesn't record why devices are attended/);
+    expect(questions.map((q) => q.split("\n")[1])).toEqual([
+      "Wave 1 (attended): 1 device",
+      "Wave 2 (attended): 1 device",
+    ]);
+    expect([a.fake.reboots, b.fake.reboots]).toEqual([1, 1]);
+  });
+
+  it("--confirm still asks before every wave, even with --attended-continuous", async () => {
+    const a = await device(2, 1, () => {}, "attended");
+    Object.assign(a.planned, { attendedBecause: ["outage"] });
+    const questions: string[] = [];
+    await runWaves(
+      [a.planned],
+      login,
+      options({
+        attendedContinuous: true,
+        confirmAll: true,
+        ask: async (q) => {
+          questions.push(q);
+          return "y";
+        },
+      }),
+    );
+    expect(questions).toHaveLength(1);
+    expect(questions[0]).toMatch(/^\nWave 1 \(attended\)/);
+  });
+
+  it("Ctrl-C during the gap after an attended wave stops before the next", async () => {
+    const a = await device(2, 1, () => {}, "attended");
+    const b = await device(3, 2, () => {}, "attended");
+    let stop = false;
+    const result = await runWaves(
+      [a.planned, b.planned],
+      login,
+      options({
+        ask: async () => "y",
+        shouldStop: () => stop,
+        sleepMs: async () => {
+          stop = true;
+        },
+      }),
+    );
+    expect(result.stopReason).toMatch(/stopped \(Ctrl-C\) after wave 1, before wave 2/);
+    expect([a.fake.reboots, b.fake.reboots]).toEqual([1, 0]);
   });
 
   it("keeps every package through the upgrade, and fails (stopping the run) on a lost one", async () => {

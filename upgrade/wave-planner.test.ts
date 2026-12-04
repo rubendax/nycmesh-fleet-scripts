@@ -7,6 +7,7 @@ import {
   DEFAULT_OPTIONS,
   type PlanOptions,
   type PlannedDevice,
+  asksEvenWhenContinuous,
   parseRosVersion,
   planUpgrade,
   upgradeNeed,
@@ -242,6 +243,37 @@ describe("planUpgrade", () => {
     expect(find(out, "10.69.0.8").phase).toBe("attended");
     // A device the survey couldn't reach stays manual.
     expect(find(out, "10.69.0.9").phase).toBe("manual");
+  });
+
+  it("records every reason a device is attended, and which still ask with --attended-continuous", () => {
+    const { devices: out } = planUpgrade({
+      devices: [...devices, router(1)],
+      topology,
+      activeByNn,
+      options: options({ coreNns: [5], attendedNns: [2, 5], mgmtNns: [4] }),
+    });
+    const hub = find(out, "10.69.0.2");
+    // The hub cuts off 6 installs (> 5), the runner at NN 4, and is named too.
+    expect(hub.attendedBecause).toEqual(["management-path", "outage", "named"]);
+    expect(asksEvenWhenContinuous(hub)).toBe(true);
+    // The exit cuts off the whole mesh, so its outage counts too.
+    expect(find(out, "10.69.0.1").attendedBecause).toEqual(["core", "outage"]);
+    expect(find(out, "10.69.0.5").attendedBecause).toEqual(["core", "named"]);
+    expect(asksEvenWhenContinuous(find(out, "10.69.0.5"))).toBe(true);
+    // Not attended: nothing recorded.
+    expect(find(out, "10.69.0.3").attendedBecause).toBeUndefined();
+
+    // Only by outage size, or only named: these go on their own.
+    const plain = plan({ attendedNns: [8] }).devices;
+    expect(find(plain, "10.69.0.2").attendedBecause).toEqual(["outage"]);
+    expect(asksEvenWhenContinuous(find(plain, "10.69.0.2"))).toBe(false);
+    expect(find(plain, "10.69.0.8").attendedBecause).toEqual(["named"]);
+    expect(asksEvenWhenContinuous(find(plain, "10.69.0.8"))).toBe(false);
+    // A plan from before attendedBecause: every attended device asks. Others never do.
+    expect(
+      asksEvenWhenContinuous({ ...find(plain, "10.69.0.2"), attendedBecause: undefined }),
+    ).toBe(true);
+    expect(asksEvenWhenContinuous(find(plain, "10.69.0.3"))).toBe(false);
   });
 
   it("always attends exits, Supernodes and POPs, and never makes them canaries", () => {

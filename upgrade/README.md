@@ -14,7 +14,8 @@ The plan sorts devices into four **phases**:
 
 - **canary:** a small sample, upgraded first.
 - **automatic:** most of the fleet, in parallel waves.
-- **attended:** big hubs, one at a time, with a person confirming each one.
+- **attended:** big hubs, one at a time, with a person at the terminal (confirming each one, or once
+  with `--attended-continuous`).
 - **manual:** devices these tools can't upgrade, so a person has to do them.
 
 You need `.env` set up as described in the [top-level README](../README.md), including `FLEET_MGMT_NN`.
@@ -100,6 +101,7 @@ pnpm upgrade:fleet --phase canary --reboot
 ```bash
 pnpm upgrade:fleet --phase automatic --reboot
 pnpm upgrade:fleet --phase attended --reboot     # its own night; read "The attended night" first
+pnpm upgrade:fleet --phase attended --reboot --attended-continuous   # the same, asking once
 ```
 
 Download each phase first (`pnpm stage:fleet-upgrade --phase automatic --download`).
@@ -145,12 +147,45 @@ Before the night:
 - Read the plan's attended waves: which hubs go, and which NNs go down with each one.
 - Have someone who can reach the bigger hubs available by phone.
 - Sit at the terminal. If no one is there to answer, attended waves stop instead of rebooting.
+- Do the dry run (`pnpm upgrade:fleet --phase attended`). For each device it lists the routers its reboot cuts
+  off that answer now (see "Downstream check" below).
 
 Each prompt shows the device, why it's attended, who loses internet, and what preflight saw. Answer:
 
 - `y` to reboot it.
 - `s` to skip it. The next run asks again. If a later device depends on a skipped one, its prompt warns you.
 - Anything else (or Enter) to stop the run.
+
+### `--attended-continuous`: ask once
+
+With `--attended-continuous`, the runner lists the night's attended devices in order and asks once before
+the first wave. After that, attended devices go one after another without asking. These still ask first:
+
+- core nodes (exits, Supernodes, POPs);
+- devices on the runner's own path to the fleet.
+
+Plans record why each device is attended (`attended_because` in the CSV), and the plan's attended waves
+say "asks first" or "goes on its own". A plan made before this option existed doesn't record that, so every
+attended device asks. Re-plan to run them continuously.
+
+There's no skip in continuous mode. Read the plan and `--exclude-nn` anything that shouldn't go tonight.
+`--confirm` still asks before every wave.
+
+### Downstream check (every attended wave)
+
+The device's own health check only looks at the device. So for attended waves, the runner also checks the
+routers its reboot cuts off: every router in the plan at an NN in its outage (worst case), in any phase.
+
+- Just before the reboot, it notes which of them accept a connection on port 22 (no login, two tries).
+- Once the device is back healthy, each of those must answer again within `--downstream-timeout`
+  (default 600 s). One answer is enough, so a flaky link isn't a failure.
+- If one doesn't answer, the device is marked failed and the run stops, even though the device itself
+  upgraded.
+- Routers that didn't answer before the reboot aren't required. NNs with no router in the plan (routerless
+  nodes, non-MikroTik routers) can't be checked. The dry run and the prompt list both.
+
+Then `--attended-gap` (default 60 s) passes before the next wave. That gives what the check can't see
+(routerless nodes, members' own routers) time to come back. Ctrl-C during the gap stops the run.
 
 ---
 

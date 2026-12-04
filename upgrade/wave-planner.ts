@@ -180,6 +180,25 @@ export interface PlanInput {
 
 export type Phase = "canary" | "automatic" | "attended" | "manual" | "skip";
 
+/**
+ * Why a device is attended. "core": at an exit or a Supernode/POP. "management-path": its
+ * reboot may cut the runner off from routers (worst case). "outage": it cuts off more than
+ * --attended-above installs (worst case). "named": planner.json / --attended-nn.
+ */
+export type AttendedReason = "core" | "management-path" | "outage" | "named";
+
+/**
+ * Whether a person still says go before this device with the runner's --attended-continuous:
+ * core nodes and devices on the runner's path. So does every attended device from a plan that
+ * didn't record why (made before attendedBecause existed): re-plan to run those continuously.
+ */
+export function asksEvenWhenContinuous(device: PlannedDevice): boolean {
+  if (device.phase !== "attended") return false;
+  const because = device.attendedBecause;
+  if (!because) return true;
+  return because.includes("core") || because.includes("management-path");
+}
+
 export interface PlannedDevice {
   host: string;
   nn: number | null;
@@ -193,6 +212,12 @@ export interface PlannedDevice {
   phase: Phase;
   /** Why the device is skipped, manual or attended. */
   reason: string;
+  /**
+   * Attended devices: every reason that applies (`reason` describes the first). The runner's
+   * --attended-continuous still asks before "core" and "management-path" devices. Absent in
+   * plans from before it was recorded: the runner then asks before every attended device.
+   */
+  attendedBecause?: AttendedReason[];
   /** OSPF router this device's outage is modelled on; null when it can't be placed. */
   anchorRouter: string | null;
   /** NNs that lose their way out while this device reboots (its own included). */
@@ -562,6 +587,17 @@ export function planUpgrade(
     } else {
       item.phase = "automatic";
     }
+    if (item.phase === "attended") {
+      // Every reason that applies, not just the first: the runner decides from these whether a
+      // person still has to say go with --attended-continuous.
+      const because: AttendedReason[] = [];
+      if (device.nn !== null && (exitNns.has(device.nn) || coreNns.has(device.nn)))
+        because.push("core");
+      if ((item.cutsOffManagementWorstCase ?? 0) > 0) because.push("management-path");
+      if ((item.outageInstallsWorstCase ?? 0) > options.attendedAbove) because.push("outage");
+      if (device.nn !== null && attendedNns.has(device.nn)) because.push("named");
+      item.attendedBecause = because;
+    }
   }
 
   // ── Ordering: downstream before upstream ───────────────────────────────
@@ -838,6 +874,7 @@ const CSV_COLUMNS: [string, (d: PlannedDevice) => unknown][] = [
   ["cuts_off_management_worst_case", (d) => d.cutsOffManagementWorstCase || ""],
   ["after", (d) => d.after.join(" ")],
   ["reason", (d) => d.reason],
+  ["attended_because", (d) => (d.attendedBecause ?? []).join(" ")],
 ];
 
 /** NNs only the worst case cuts off. */
@@ -923,8 +960,14 @@ export function toMarkdown(plan: UpgradePlan): string {
       "",
     );
     for (const wave of waves) {
+      const asks =
+        wave.phase !== "attended"
+          ? ""
+          : wave.hosts.some((host) => asksEvenWhenContinuous(byHost.get(host) as PlannedDevice))
+            ? " (asks first, even with --attended-continuous)"
+            : " (goes on its own with --attended-continuous)";
       lines.push(
-        `### Wave ${wave.index}: ${wave.hosts.length} devices, ${wave.installsAtRisk} installs at risk`,
+        `### Wave ${wave.index}: ${wave.hosts.length} devices, ${wave.installsAtRisk} installs at risk${asks}`,
         "",
         "| NN | Host | Identity | Board | Version | Installs at risk |",
         "|---|---|---|---|---|---:|",
