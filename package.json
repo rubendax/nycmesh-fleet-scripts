@@ -14,6 +14,7 @@
     "stage:fleet-upgrade": "node --experimental-strip-types --disable-warning=ExperimentalWarning upgrade/stage-packages.ts",
     "upgrade:fleet": "node --experimental-strip-types --disable-warning=ExperimentalWarning upgrade/run-upgrade.ts",
     "check:fleet-upgrade": "node --experimental-strip-types --disable-warning=ExperimentalWarning upgrade/post-check.ts",
+    "stop:fleet-upgrade": "node --experimental-strip-types --disable-warning=ExperimentalWarning upgrade/stop.ts",
     "fix:meshaddr-accept": "node --experimental-strip-types --disable-warning=ExperimentalWarning fixes/meshaddr-accept/meshaddr-accept.ts",
     "fix:bridge-filters": "node --experimental-strip-types --disable-warning=ExperimentalWarning fixes/bridge-filters/enable-bridge-filters.ts",
     "fix:graphing": "node --experimental-strip-types --disable-warning=ExperimentalWarning fixes/graphing/add-graphing.ts",

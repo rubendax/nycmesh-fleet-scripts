@@ -26,9 +26,8 @@
  * 2. Download, right before the reboot (after any prompt): the stager's own
  *    per-device code checks again, checks for updates on our channel, and
  *    downloads the patched release it offers. Outside the canary phase, that
- *    release must be one some device has already come back healthy on in an
- *    earlier --reboot run (the version pin), so a new release from MikroTik
- *    goes through the canaries first; an unproven one isn't downloaded. A
+ *    release must be proven on the device's board class (the version pin,
+ *    below); an unproven one isn't downloaded. A
  *    device whose download doesn't happen is left out (not-downloaded); if
  *    more than --max-preflight-failed of the downloads fail outright, the
  *    run stops. Then reboot every device that has its download, at once (the
@@ -71,8 +70,8 @@
  * Without --reboot it's a dry run: preflight and baselines only, nothing
  * changed (no binary backup either). --reboot only starts waves inside
  * --window (default 03:00-06:00, local time) unless --ignore-window. A run
- * started before the window waits for it to open (only before the first
- * wave, and for at most 12 hours).
+ * started before the window waits for it to open (before the first wave,
+ * for at most 12 hours; and after a soak, below).
  * Attended waves ask first (--confirm asks for every wave), showing why the
  * device needs a person, what goes down with it and what preflight saw: y
  * reboots, s skips it (it stays on its old version; the next run asks
@@ -87,16 +86,33 @@
  * Then --attended-gap (default 60 s) passes before the next wave.
  * --reboot refuses to run unless FLEET_MGMT_NN matches the NN the plan was
  * made for (the plan's attended devices depend on where the runner is).
- * --reboot also refuses to reboot automatic or attended devices until every
- * canary in the plan has a completed "upgraded" result from an earlier
- * --reboot run; --canary-override WHY proceeds anyway.
- * Ctrl-C: the wave being rebooted is finished and checked, then the run stops;
- * pressed during a wave's preflight, that wave isn't rebooted.
+ *
+ * Proof per release and board class (proof.ts). Outside the canary phase, a
+ * device only gets a release that's proven on its board ("OmniTIK 5 PoE ac
+ * (mipsbe)"), or, where no device of its board has taken it, on its
+ * architecture: devices came back healthy on it in an earlier (or this)
+ * --reboot run, at least --soak-hours (default 20) ago, and were re-checked
+ * since. The proof comes from every earlier run's results.json, whatever the
+ * plan. So the canaries are wave 0 of one run: after them, a wave whose
+ * devices need a release that's still soaking waits for the soak, then for
+ * the next window (normally the following night), and re-checks the soaked
+ * devices (the oldest few) before it starts: same version, not rebooted
+ * since, OSPF and internet as after the upgrade. A failed re-check stops the
+ * run; the next run re-checks again. A class nobody has proven a release on
+ * is left out (--allow-unproven-release goes ahead anyway).
+ *
+ * Stopping: Ctrl-C, or `pnpm stop:fleet-upgrade` from anywhere with the data
+ * directory (stop.ts), checked before each wave, while it waits, and between
+ * attended devices. The wave being rebooted is finished and checked first;
+ * stopped during a wave's preflight, that wave isn't rebooted. The stop file
+ * keeps new --reboot runs from starting until it's cleared.
+ * results.json is written after each wave, so a stopped or crashed run keeps
+ * what it did (and its proof). A --reboot run keeps upgrade-status.txt in the
+ * data directory up to date: what it's doing or waiting for.
  *
  * Usage (from the repo root, with .env present):
- *   pnpm upgrade:fleet --phase canary                     # dry run
- *   pnpm upgrade:fleet --phase canary --reboot
- *   pnpm upgrade:fleet --phase automatic --reboot
+ *   pnpm upgrade:fleet --phase canary,automatic           # dry run
+ *   pnpm upgrade:fleet --phase canary,automatic --reboot  # canaries, a day's soak, the rest
  *   pnpm upgrade:fleet --phase attended --reboot          # asks before each device
  *   pnpm upgrade:fleet --phase attended --reboot --attended-continuous   # asks once
  */
@@ -142,6 +158,16 @@ import {
 import { type Selection, describePlan, resolvePlan, selectDevices } from "./plan.ts";
 import { checkRunnerLocation } from "./planner-config.ts";
 import {
+  DEFAULT_SOAK_HOURS,
+  type ProofBook,
+  type Readiness,
+  type Recheck,
+  type UpgradeRecord,
+  loadProofBook,
+  proofKeys,
+  recordFromRun,
+} from "./proof.ts";
+import {
   DEFAULT_DOWNLOAD_TIMEOUT_SEC,
   DEFAULT_RAM_HEADROOM,
   DEFAULT_SPACE_MARGIN,
@@ -149,6 +175,7 @@ import {
   extraPackageNames,
   stageDevice,
 } from "./stage-packages.ts";
+import { readStop, statusFile, stopFile } from "./stop.ts";
 import { type UpgradeSession, openUpgradeSession } from "./upgrade-ssh.ts";
 import { type VersionPolicy, parseRosVersion, planVersionPolicy, upgradeNeed } from "./versions.ts";
 import {
@@ -419,6 +446,9 @@ export interface DeviceRun {
   wave: number | null;
   /** What preflight decided to install on it (the v6 or v7 target for its version). */
   targetVersion?: string;
+  /** Its board and architecture (the plan's): what proof of a release is kept by (proof.ts). */
+  board?: string;
+  architecture?: string;
   /**
    * Nothing (of ours) downloaded yet: the run downloads it from --channel right before
    * rebooting its wave (another channel's download is replaced).
@@ -528,10 +558,11 @@ export interface RunnerOptions {
   /** Which versions count as fixed, and the v6/v7 targets: the ones the plan was made with. */
   versions: VersionPolicy;
   /**
-   * The version pin: releases devices have come back healthy on in earlier --reboot runs. Outside
-   * the canary phase only these are rebooted into. Unset: no pin (--allow-unproven-release).
+   * The version pin, per board class (proof.ts): outside the canary phase, a device is only
+   * rebooted into a release proven on its kind of hardware. Unset: no pin
+   * (--allow-unproven-release).
    */
-  provenVersions?: string[];
+  proof?: ProofBook;
   binaryBackup: boolean;
   outDir: string;
   rebootTimeoutSec: number;
@@ -794,72 +825,6 @@ export function loadKnownMoves(fleetData: string): Map<string, string> {
 
 const fileSafe = (text: string) => text.replace(/[^\w.-]+/g, "_");
 
-/** A canary's latest recorded reboot result, from any earlier run under fleetData. */
-export interface CanaryGate {
-  canaries: number;
-  /** Why the gate is closed; empty when every canary is recorded healthy. */
-  problems: string[];
-  /** Healthy canary results that still have warnings (a moved address). */
-  warnings: string[];
-  /**
-   * Releases any device has come back healthy on ("upgraded") in an earlier --reboot run, any
-   * plan: the version pin's list. A release MikroTik ships mid-rollout isn't on it until a canary
-   * has taken it.
-   */
-  provenVersions: string[];
-}
-
-/**
- * Whether the plan's canaries have all come back healthy in an earlier
- * --reboot run. A canary is healthy only after the runner finished checking it
- * (state "upgraded"), not from a dry run, a failed preflight, or a skip.
- */
-export function checkCanaryGate(plan: UpgradePlan, fleetData: string): CanaryGate {
-  const canaries = plan.devices.filter((d) => d.phase === "canary");
-  const latest = new Map<string, DeviceRun>();
-  if (existsSync(fleetData)) {
-    const runs = readdirSync(fleetData)
-      .filter((name) => /^upgrade-\d{8}-\d{6}-reboot$/.test(name))
-      .sort();
-    for (const name of runs) {
-      const file = path.join(fleetData, name, "results.json");
-      if (!existsSync(file)) continue;
-      try {
-        const parsed = JSON.parse(readFileSync(file, "utf8")) as {
-          mode?: string;
-          result?: RunResult;
-        };
-        if (parsed.mode && parsed.mode !== "reboot") continue;
-        for (const run of parsed.result?.devices ?? []) latest.set(run.host, run);
-      } catch {
-        // Unreadable results: nothing learned from that run.
-      }
-    }
-  }
-
-  const proven = new Set<string>();
-  for (const run of latest.values()) {
-    if (run.state === "upgraded" && run.after?.version) proven.add(bareVersion(run.after.version));
-  }
-  const problems: string[] = [];
-  const warnings: string[] = [];
-  for (const canary of canaries) {
-    const who = `NN ${canary.nn ?? "?"} ${canary.host}`;
-    const run = latest.get(canary.host);
-    if (!run) {
-      problems.push(`${who}: no --reboot result yet`);
-      continue;
-    }
-    if (run.state === "upgraded" || run.state === "already-upgraded") {
-      for (const warning of run.warnings ?? []) warnings.push(`${who}: ${warning}`);
-      continue;
-    }
-    const detail = [...(run.problems ?? []), ...(run.notes ?? [])].filter(Boolean).join("; ");
-    problems.push(`${who}: ${run.state}${detail ? ` (${detail})` : ""}`);
-  }
-  return { canaries: canaries.length, problems, warnings, provenVersions: [...proven].sort() };
-}
-
 export async function preflight(
   device: PlannedDevice,
   login: SshLogin,
@@ -873,6 +838,8 @@ export async function preflight(
     state: "preflight-failed",
     problems: [],
     notes: [],
+    board: device.boardName ?? "",
+    architecture: device.architecture ?? "",
   };
   let session: UpgradeSession | null = null;
   try {
@@ -890,6 +857,7 @@ export async function preflight(
     }
     const snap = await takeSnapshot(session);
     run.baseline = snap;
+    if (!run.architecture) run.architecture = snap.arch;
     const addresses = parseAddresses(
       await session.run("addresses", PRINT_TIMEOUT_SEC).catch(() => ""),
     );
@@ -941,8 +909,8 @@ export async function preflight(
       run.staged = true;
       run.notes.push(decision.note);
       // The version pin: outside the canary phase, only a release that's been through the fleet.
-      const unproven = pinVeto(device, options)?.(decision.version);
-      if (unproven) run.problems.push(`${decision.version} ${unproven}`);
+      const unproven = pinVeto(device, run, options)?.(decision.version);
+      if (unproven) run.problems.push(unproven);
     }
     // A package file would install on the same reboot, next to (or instead of) the download.
     for (const file of await session.listRoot(PRINT_TIMEOUT_SEC)) {
@@ -1023,6 +991,69 @@ export async function preflight(
   }
 }
 
+// ── Re-checking soaked canaries (proof.ts) ───────────────────────────────
+
+/** Slack for "not rebooted since": its uptime against the time since it came back. */
+const RECHECK_UPTIME_SLACK_SEC = 300;
+
+/**
+ * After the soak, before a release counts as proven: is a device that came back healthy on it
+ * still healthy? Still on the release, not rebooted since (no crash, no watchdog), OSPF up if it
+ * had any, internet from every path that worked after the upgrade. Unreachable is a failure.
+ */
+export async function recheckDevice(
+  record: UpgradeRecord,
+  key: string,
+  round: string,
+  login: SshLogin,
+  options: RunnerOptions,
+  /** Now (ms): the run's clock. */
+  now: number = Date.now(),
+): Promise<Recheck> {
+  const problems: string[] = [];
+  const host = record.address ?? record.host;
+  try {
+    const session = await openFor(host, login, options, record.host);
+    try {
+      const snap = await takeSnapshot(session);
+      if (!isVersion(snap.version, record.release)) {
+        problems.push(`now on ${snap.version}, not ${record.release}`);
+      }
+      const sinceBackSec = (now - record.backAt) / 1000;
+      if (snap.uptimeSec !== null && snap.uptimeSec < sinceBackSec - RECHECK_UPTIME_SLACK_SEC) {
+        problems.push(
+          `rebooted since: up ${Math.round(snap.uptimeSec / 60)} min, back from the upgrade ${Math.round(sinceBackSec / 3600)} h ago`,
+        );
+      }
+      if (record.hadOspf && snap.ospf.length === 0) problems.push("no OSPF neighbour in Full");
+    } finally {
+      session.close();
+    }
+    for (const path_ of record.internet) {
+      const result = await pingInternet(
+        path_.from === "device" ? host : path_.host,
+        login,
+        options,
+        path_.from === "device" ? record.host : path_.host,
+      );
+      if (!result.ok) problems.push(`no internet from the ${path_.from}: ${result.detail}`);
+    }
+  } catch (error) {
+    problems.push(`unreachable: ${errorMessage(error)}`);
+  }
+  return {
+    round,
+    key,
+    arch: record.keys.arch,
+    release: record.release,
+    host: record.host,
+    nn: record.nn,
+    at: new Date(now).toISOString(),
+    ok: problems.length === 0,
+    problems,
+  };
+}
+
 // ── Compromise check, right before the reboot ────────────────────────────
 
 const AUDIT_TIMEOUT_SEC = 60;
@@ -1083,17 +1114,25 @@ function stagingOptions(
 /**
  * The version pin, for one device: why a release mustn't be installed on it, or null. Canaries
  * aren't pinned (they're what proves a release), nor is anything with --allow-unproven-release.
+ * Otherwise the release must be proven on its board class, or (no device of its board on that
+ * release) its architecture: proof.ts. A proof by architecture is noted on the run.
  */
 function pinVeto(
   device: PlannedDevice,
+  run: DeviceRun,
   options: RunnerOptions,
 ): ((release: string) => string | null) | undefined {
-  const proven = options.provenVersions;
-  if (!proven || device.phase === "canary") return undefined;
-  return (release) =>
-    proven.includes(release)
-      ? null
-      : `hasn't come back healthy on any device yet (proven: ${proven.length ? proven.join(", ") : "none"}); let the canaries take it first, or --allow-unproven-release`;
+  const proof = options.proof;
+  if (!proof || device.phase === "canary") return undefined;
+  return (release) => {
+    const { why, note } = proof.problem(
+      proofKeys(run.board ?? "", run.architecture ?? ""),
+      release,
+      Date.now(),
+    );
+    if (!why && note && !run.notes.includes(note)) run.notes.push(note);
+    return why;
+  };
 }
 
 /** Preflight: whether the stager would download to it now (room, nothing else waiting). Problems, if not. */
@@ -1129,7 +1168,7 @@ async function downloadNow(
   const result = await stageDevice(
     device,
     login,
-    { ...stagingOptions(options, "download"), releaseVeto: pinVeto(device, options) },
+    { ...stagingOptions(options, "download"), releaseVeto: pinVeto(device, run, options) },
     run.address ?? device.host,
   );
   if (result.outcome === "downloaded" || result.outcome === "already-downloaded") {
@@ -1137,10 +1176,10 @@ async function downloadNow(
     run.needsDownload = false;
     const release = result.release as string;
     // Already there (it raced us): it never went through the pin, so check it now.
-    const unproven = pinVeto(device, options)?.(release);
+    const unproven = pinVeto(device, run, options)?.(release);
     if (unproven) {
       run.state = "not-downloaded";
-      run.problems.push(`${release} ${unproven}`);
+      run.problems.push(unproven);
       return "blocked";
     }
     run.targetVersion = release;
@@ -1576,18 +1615,42 @@ export interface WaveOptions extends RunnerOptions {
   ask?: (question: string) => Promise<string>;
   log?: (line: string) => void;
   sleepMs?: (ms: number) => Promise<void>;
+  /** After each wave and re-check round: the results so far, to save (a run can wait a day). */
+  onProgress?: (result: RunResult) => void;
+  /** What the run is doing now, in a line, for the status file. */
+  onStatus?: (status: string) => void;
 }
 
 export interface RunResult {
   devices: DeviceRun[];
   stoppedAt: number | null;
   stopReason: string;
+  /** Re-checks of soaked canaries this run made (proof.ts). */
+  rechecks?: Recheck[];
 }
 
 export async function runWaves(
   devices: PlannedDevice[],
   login: SshLogin,
   options: WaveOptions,
+): Promise<RunResult> {
+  const rechecks: Recheck[] = [];
+  const result = await runAllWaves(devices, login, options, rechecks);
+  return { ...result, rechecks };
+}
+
+const keysOf = (d: PlannedDevice) => proofKeys(d.boardName ?? "", d.architecture ?? "");
+const plainKey = (key: string) => key.replace(/^(board|arch) /, "");
+const clock = (ms: number) => {
+  const d = new Date(ms);
+  return `${d.toDateString().slice(0, 10)} ${d.toTimeString().slice(0, 5)}`;
+};
+
+async function runAllWaves(
+  devices: PlannedDevice[],
+  login: SshLogin,
+  options: WaveOptions,
+  rechecks: Recheck[],
 ): Promise<RunResult> {
   const log = options.log ?? console.log;
   const now = options.now ?? (() => new Date());
@@ -1599,6 +1662,17 @@ export async function runWaves(
   const waves = [...new Set(devices.map((d) => d.wave as number))].sort((a, b) => a - b);
   const pause = options.sleepMs ?? ((ms: number) => sleep(ms / 1000));
   const ask = options.ask ?? askAtTerminal;
+  const status = (text: string) => options.onStatus?.(text);
+  const progress = () =>
+    options.onProgress?.({ devices: all, stoppedAt: null, stopReason: "", rechecks });
+  /** Waits until `ready()`, checking every 15 s; false if stopped (Ctrl-C, the stop file). */
+  const waitFor = async (ready: () => boolean): Promise<boolean> => {
+    while (!ready()) {
+      if (options.shouldStop?.()) return false;
+      await pause(15_000);
+    }
+    return true;
+  };
 
   // --attended-continuous: one go-ahead for the whole run, from a person at the terminal.
   const continuous = Boolean(options.attendedContinuous) && !options.confirmAll;
@@ -1628,15 +1702,44 @@ export async function runWaves(
     if (options.shouldStop?.()) {
       return { devices: all, stoppedAt: wave, stopReason: `stopped (Ctrl-C) before wave ${wave}` };
     }
+
+    // ── Proof (proof.ts): canaries soaked and re-checked before anything else goes ──
+    const book = options.reboot ? options.proof : undefined;
+    const pinned = book ? members.filter((d) => d.phase !== "canary") : [];
+    let soakWaited = false;
+    if (book && pinned.length) {
+      const waits = pinned
+        .map((d) => book.readiness(keysOf(d), now().getTime()))
+        .filter((r) => r.kind === "wait");
+      if (waits.length) {
+        const until = Math.max(...waits.map((w) => w.until));
+        const what = [...new Set(waits.map((w) => `${w.release} on ${plainKey(w.key)}`))].join(
+          ", ",
+        );
+        const line = `waiting until ${clock(until)} for the canaries (${what}) to soak, then for the ${options.window} window, before wave ${wave}`;
+        log(`\nWave ${wave}: ${line}. To call off the rest: pnpm stop:fleet-upgrade (or Ctrl-C).`);
+        status(line);
+        progress();
+        if (!(await waitFor(() => now().getTime() >= until))) {
+          return {
+            devices: all,
+            stoppedAt: wave,
+            stopReason: "stopped (Ctrl-C) while the canaries soaked",
+          };
+        }
+        soakWaited = true;
+      }
+    }
+
     if (
       options.reboot &&
       !options.ignoreWindow &&
-      options.waitForWindow &&
-      all.length === 0 &&
+      (options.waitForWindow || soakWaited) &&
+      (all.length === 0 || soakWaited) &&
       !inWindow(options.window, now())
     ) {
       const minutes = minutesUntilWindow(options.window, now());
-      if (minutes > MAX_WAIT_MINUTES) {
+      if (minutes > MAX_WAIT_MINUTES && !soakWaited) {
         return {
           devices: all,
           stoppedAt: wave,
@@ -1647,15 +1750,13 @@ export async function runWaves(
       log(
         `Waiting for the ${options.window} window (about ${minutes} min, until ${opens.toTimeString().slice(0, 5)}). Ctrl-C to stop.`,
       );
-      while (!inWindow(options.window, now())) {
-        if (options.shouldStop?.()) {
-          return {
-            devices: all,
-            stoppedAt: wave,
-            stopReason: "stopped (Ctrl-C) while waiting for the window",
-          };
-        }
-        await pause(15_000);
+      status(`waiting for the ${options.window} window, before wave ${wave}`);
+      if (!(await waitFor(() => inWindow(options.window, now())))) {
+        return {
+          devices: all,
+          stoppedAt: wave,
+          stopReason: "stopped (Ctrl-C) while waiting for the window",
+        };
       }
       log(`Window open: starting at ${now().toTimeString().slice(0, 5)}`);
     }
@@ -1666,6 +1767,43 @@ export async function runWaves(
         stopReason: `outside the ${options.window} window; not starting wave ${wave}`,
       };
     }
+
+    // Soaked canaries are re-checked once, right before the first wave that needs them. A
+    // failed re-check stops the run: that's what canaries are for.
+    if (book && pinned.length) {
+      const due = new Map<string, Extract<Readiness, { kind: "recheck" }>>();
+      for (const d of pinned) {
+        const r = book.readiness(keysOf(d), now().getTime());
+        if (r.kind === "recheck") due.set(`${r.key}\u0000${r.release}`, r);
+      }
+      for (const r of due.values()) {
+        const round = now().toISOString();
+        log(
+          `\nRe-checking ${r.records.length} device(s) that came back on ${r.release} (${plainKey(r.key)}) at least the soak ago`,
+        );
+        status(`re-checking the canaries of ${r.release} on ${plainKey(r.key)}`);
+        const done = await pool(r.records, options.workers, (rec) =>
+          recheckDevice(rec, r.key, round, login, options, now().getTime()),
+        );
+        book.addRechecks(done);
+        rechecks.push(...done);
+        for (const c of done) {
+          log(
+            `  ${c.ok ? "still healthy" : "FAILED       "} NN ${String(c.nn ?? "?").padEnd(5)} ${c.host}${c.ok ? "" : ` — ${c.problems.join("; ")}`}`,
+          );
+        }
+        progress();
+        const bad = done.filter((c) => !c.ok);
+        if (bad.length) {
+          return {
+            devices: all,
+            stoppedAt: wave,
+            stopReason: `canary re-check failed: ${r.release} on ${plainKey(r.key)} isn't proven (${bad.map((c) => `NN ${c.nn ?? "?"} ${c.host}: ${c.problems.join(", ")}`).join("; ")}). Look at them; the next run re-checks again`,
+          };
+        }
+      }
+    }
+    status(`wave ${wave} of ${waves.at(-1)}: ${members.length} devices`);
 
     log(`\nWave ${wave}: ${members.length} devices — preflight`);
     const runs = await pool(members, options.workers, (d) => preflight(d, login, options));
@@ -1825,6 +1963,11 @@ export async function runWaves(
         log(`Wave ${wave}: back; waiting for the routers it cut off to answer again`);
         await Promise.all(going.map((run) => awaitDownstream(run, options)));
       }
+      // Each device back healthy is evidence for its release on its kind of hardware.
+      for (const run of going) {
+        const evidence = recordFromRun(run);
+        if (evidence) options.proof?.add(evidence);
+      }
       runs.forEach(record);
       for (const run of going) {
         log(
@@ -1882,6 +2025,7 @@ export async function runWaves(
         // A second line for each device it touched: events.jsonl is a log, latest last.
         for (const run of runs) if (before.get(run.host) && run.state !== "upgraded") record(run);
       }
+      progress();
     }
   }
   return { devices: all, stoppedAt: null, stopReason: "" };
@@ -2008,11 +2152,14 @@ Options:
   --downstream-timeout N    after an attended device is healthy, seconds for the routers its reboot
                             cut off (those that answered before it) to answer again; one that
                             doesn't fails the device and stops the run (default 600)
-  --canary-override WHY     reboot automatic/attended devices even though the plan's canaries aren't
-                            all recorded healthy; WHY is logged and saved in results.json
+  --soak-hours N             outside the canary phase, a release must be proven on the device's
+                            board class (else its architecture): devices of that class came back
+                            healthy on it at least N hours ago (default 20), and are still healthy
+                            when re-checked. A run waits for its canaries to soak, then for the
+                            window. pnpm stop:fleet-upgrade calls it off
   --allow-unproven-release WHY
-                            outside the canary phase, reboot into releases no device has come back
-                            healthy on yet (the version pin); WHY is logged and saved in results.json
+                            reboot into releases that aren't proven on the device's board class;
+                            WHY is logged and saved in results.json
   --download-timeout N      seconds one device's download may take (default 600)
   --ram-headroom-mib N      free RAM to keep after the download where the root is a RAM disk
                             (default 32: the fleet's low-memory.reboot threshold)
@@ -2059,6 +2206,7 @@ async function main(): Promise<void> {
       "attended-gap": { type: "string", default: String(DEFAULT_ATTENDED_GAP_SEC) },
       "downstream-timeout": { type: "string", default: String(DEFAULT_DOWNSTREAM_TIMEOUT_SEC) },
       "canary-override": { type: "string" },
+      "soak-hours": { type: "string", default: String(DEFAULT_SOAK_HOURS) },
       "allow-unproven-release": { type: "string" },
       "binary-backup": { type: "boolean", default: false },
       "reboot-timeout": { type: "string", default: "900" },
@@ -2096,47 +2244,22 @@ async function main(): Promise<void> {
   const versions = planVersionPolicy(plan.options, planPath);
   const devices = selectDevices(plan, selection);
 
-  // The canaries are the first devices through the upgrade. Don't reboot
-  // anything else until an earlier run has finished checking all of them.
-  const notCanaries = devices.some((d) => d.phase === "automatic" || d.phase === "attended");
-  const gate = checkCanaryGate(plan, DEFAULT_FLEET_DATA);
-  const gateDetail = gate.problems.map((problem) => `  ${problem}`).join("\n");
-  const override = args["canary-override"];
-  const overrodeCanaries =
-    notCanaries && args.reboot && gate.problems.length > 0 && Boolean(override);
-  if (notCanaries && gate.problems.length > 0) {
-    if (args.reboot && !override) {
-      throw new Error(
-        [
-          `The canary gate is closed: ${gate.problems.length} of ${gate.canaries} canary device(s) aren't recorded healthy.`,
-          gateDetail,
-          `Run the canary night first: pnpm upgrade:fleet --plan ${path.basename(planPath)} --phase canary --reboot`,
-          "Then check it: pnpm check:fleet-upgrade --phase canary",
-          `If someone else ran the canaries, their results are on their machine, not in ${DEFAULT_FLEET_DATA}: see "One operator per round" in upgrade/README.md. Don't override for that.`,
-          'To reboot anyway, say why: --canary-override "reason"',
-        ].join("\n"),
-      );
-    }
-    if (args.reboot) console.warn(`WARNING: canary gate overridden (${override}):\n${gateDetail}`);
-    else
-      console.warn(`WARNING (a --reboot run would refuse): canary gate is closed:\n${gateDetail}`);
-  } else if (notCanaries && gate.canaries === 0) {
-    console.warn("WARNING: this plan has no canaries; nothing was validated first.");
+  if (args["canary-override"]) {
+    throw new Error(
+      '--canary-override is gone: releases are proven per board class now, from every earlier run, not by one plan\'s canaries (see upgrade/README.md). To reboot into an unproven release anyway: --allow-unproven-release "reason"',
+    );
   }
-  // The version pin: outside the canary phase, only into releases a device has come back healthy on.
+  // pnpm stop:fleet-upgrade: no new reboot run until it's cleared.
+  const stopped = readStop(DEFAULT_FLEET_DATA);
+  if (stopped) {
+    const why = `A stop is in place (${stopFile(DEFAULT_FLEET_DATA)}): ${stopped}`;
+    if (args.reboot) throw new Error(`${why}\nTo run again: pnpm stop:fleet-upgrade --clear`);
+    console.warn(`WARNING (a --reboot run would refuse): ${why}`);
+  }
   const unproven = args["allow-unproven-release"];
-  const provenVersions = unproven ? undefined : gate.provenVersions;
-  if (notCanaries) {
-    if (unproven) console.warn(`WARNING: version pin off (${unproven})`);
-    else {
-      console.log(
-        `Version pin: only releases devices have come back healthy on: ${gate.provenVersions.join(", ") || "none yet"}`,
-      );
-    }
-  }
-  if (notCanaries && gate.warnings.length > 0) {
-    console.warn("Canaries came back with warnings:");
-    for (const warning of gate.warnings) console.warn(`  ${warning}`);
+  const soakHours = Number(args["soak-hours"]);
+  if (!Number.isFinite(soakHours) || soakHours < 0) {
+    throw new Error(`--soak-hours must be a number of hours, not ${args["soak-hours"]}`);
   }
 
   try {
@@ -2164,6 +2287,24 @@ async function main(): Promise<void> {
   );
   mkdirSync(outDir, { recursive: true });
 
+  // Proof per release and board class (proof.ts), from every earlier --reboot run.
+  const book = loadProofBook(DEFAULT_FLEET_DATA, soakHours * 3600, outDir);
+  const pinnedKeys = devices
+    .filter((d) => d.phase !== "canary")
+    .flatMap((d) => {
+      const keys = proofKeys(d.boardName ?? "", d.architecture ?? "");
+      return [book.keyFor(keys).key];
+    });
+  if (pinnedKeys.length) {
+    if (unproven) console.warn(`WARNING: proof per board class is off (${unproven})`);
+    else {
+      console.log(
+        `Proof (releases come back healthy, soaked ${soakHours} h and re-checked, per board class):`,
+      );
+      for (const line of book.summary(pinnedKeys, Date.now())) console.log(`  ${line}`);
+    }
+  }
+
   const float = (value: string) => {
     const n = Number(value);
     if (!Number.isFinite(n) || n < 0) throw new Error(`Not a number: ${value}`);
@@ -2177,7 +2318,7 @@ async function main(): Promise<void> {
     reboot: args.reboot,
     channel,
     versions,
-    provenVersions,
+    proof: unproven ? undefined : book,
     binaryBackup: args["binary-backup"],
     outDir,
     rebootTimeoutSec: float(args["reboot-timeout"]),
@@ -2216,27 +2357,70 @@ async function main(): Promise<void> {
     stop: "Finishing this wave, then stopping. (Press Ctrl-C again to quit now; rebooted devices then go unchecked.)",
     quit: "Quitting now. Run pnpm check:fleet-upgrade on this wave, and cancel any download it left: pnpm stage:fleet-upgrade (this run's selection) --cancel",
   });
+  // Results are saved as the run goes (after each wave, and before waiting): a run can wait a
+  // day for its canaries, and what it learned mustn't be lost if it's interrupted.
+  const saveResults = (result: RunResult) =>
+    writeFileAtomic(
+      path.join(outDir, "results.json"),
+      `${JSON.stringify(
+        {
+          planPath,
+          mode,
+          ...(unproven ? { allowUnprovenRelease: unproven } : {}),
+          result,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  const started = new Date();
+  const writeStatus = (now: string) => {
+    if (!args.reboot) return;
+    writeFileAtomic(
+      statusFile(DEFAULT_FLEET_DATA),
+      [
+        `Updated ${new Date().toISOString()}`,
+        `Now: ${now}`,
+        "",
+        `Run: pid ${process.pid}, started ${started.toISOString()}, output ${outDir}`,
+        `Plan: ${planPath}`,
+        `Selection: ${process.argv.slice(2).join(" ")}`,
+        'To call off the rest: pnpm stop:fleet-upgrade --reason "why"',
+        "",
+        ...(unproven
+          ? [`Proof per board class is off: ${unproven}`]
+          : ["Proof:", ...book.summary(pinnedKeys, Date.now()).map((line) => `  ${line}`)]),
+        "",
+      ].join("\n"),
+    );
+  };
+  writeStatus("starting");
+  // What was saved last: an error mid-run keeps it (and its proof) rather than overwriting it.
+  let lastProgress: RunResult | null = null;
   const result = await runWaves(
     devices,
     { username, password },
-    { ...options, shouldStop: stopping },
-  ).catch(
-    (error) => ({ devices: [], stoppedAt: null, stopReason: errorMessage(error) }) as RunResult,
-  );
-
-  writeFileAtomic(
-    path.join(outDir, "results.json"),
-    `${JSON.stringify(
-      {
-        planPath,
-        mode,
-        ...(overrodeCanaries ? { canaryOverride: override } : {}),
-        ...(unproven ? { allowUnprovenRelease: unproven } : {}),
-        result,
+    {
+      ...options,
+      shouldStop: () => stopping() || readStop(DEFAULT_FLEET_DATA) !== null,
+      onProgress: (progress) => {
+        lastProgress = progress;
+        saveResults(progress);
       },
-      null,
-      2,
-    )}\n`,
+      onStatus: writeStatus,
+    },
+  ).catch(
+    (error): RunResult => ({
+      ...(lastProgress ?? { devices: [], stoppedAt: null }),
+      stopReason: errorMessage(error),
+    }),
+  );
+  saveResults(result);
+  const stopNote = readStop(DEFAULT_FLEET_DATA);
+  writeStatus(
+    result.stopReason
+      ? `stopped: ${result.stopReason}${stopNote ? ` (stop file: ${stopNote})` : ""}`
+      : "done",
   );
   const counts = new Map<string, number>();
   for (const run of result.devices) counts.set(run.state, (counts.get(run.state) ?? 0) + 1);

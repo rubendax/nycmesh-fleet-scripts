@@ -7,11 +7,11 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { FakeRouterOs, newTestHostKey } from "../lib/routeros/fake-routeros.ts";
 import { parseOspfFull, parseUptime } from "../lib/routeros/parse.ts";
+import { ProofBook, type UpgradeRecord, proofKeys } from "./proof.ts";
 import {
   type Snapshot,
   type WaveOptions,
   type WirelessPeer,
-  checkCanaryGate,
   describeBaseline,
   downstreamRouters,
   findersFor,
@@ -25,11 +25,12 @@ import {
   parseNeighbors,
   parseRegistrations,
   parseRunningStatic,
+  recheckDevice,
   runWaves,
 } from "./run-upgrade.ts";
 import { TEST_VERSIONS } from "./test-versions.ts";
 import { UPGRADE_COMMANDS } from "./upgrade-ssh.ts";
-import type { PlannedDevice, UpgradePlan } from "./wave-planner.ts";
+import type { PlannedDevice } from "./wave-planner.ts";
 
 describe("parsing", () => {
   it("reads uptimes", () => {
@@ -290,6 +291,8 @@ async function device(
     host: `10.69.0.${nn}`,
     nn,
     identity: `nycmesh-${nn}-omni`,
+    boardName: "OmniTIK 5 PoE ac",
+    architecture: "mipsbe",
     phase,
     wave,
     night: 1,
@@ -323,6 +326,50 @@ function options(overrides: Partial<WaveOptions> = {}): WaveOptions {
   };
 }
 const login = { username: "admin", password: "pw" };
+
+/** A proof book where `release` is proven (soaked and re-checked) on a board class. */
+function provenBook(
+  releases: string[],
+  board = "OmniTIK 5 PoE ac",
+  arch = "mipsbe",
+  soakSec = 20 * 3600,
+): ProofBook {
+  const book = new ProofBook(soakSec);
+  const keys = proofKeys(board, arch);
+  const backAt = Date.now() - 30 * 3600_000;
+  for (const release of releases) {
+    book.add(evidence({ release, keys, backAt }));
+    book.addRechecks([
+      {
+        round: "2026-11-01T03:00:00.000Z",
+        key: keys.board,
+        arch: keys.arch,
+        release,
+        host: "10.69.9.9",
+        nn: 9,
+        at: "2026-11-01T03:00:00.000Z",
+        ok: true,
+        problems: [],
+      },
+    ]);
+  }
+  return book;
+}
+
+function evidence(overrides: Partial<UpgradeRecord>): UpgradeRecord {
+  return {
+    host: "10.69.9.9",
+    nn: 9,
+    identity: "nycmesh-9-omni",
+    release: "6.49.23",
+    keys: proofKeys("OmniTIK 5 PoE ac", "mipsbe"),
+    rebootAt: Date.now() - 30 * 3600_000 - 120_000,
+    backAt: Date.now() - 30 * 3600_000,
+    hadOspf: false,
+    internet: [],
+    ...overrides,
+  };
+}
 
 describe("runWaves", () => {
   it("dry run: checks and saves configs, reboots nothing", async () => {
@@ -542,7 +589,7 @@ describe("runWaves", () => {
     expect(stray.fake.reboots).toBe(0);
   });
 
-  it("the version pin: outside the canary phase, only releases a device has come back healthy on", async () => {
+  it("the version pin: outside the canary phase, only releases proven on its board class", async () => {
     const fresh = await device(2, 1, (f) => {
       f.updateDownloaded = "6.49.24";
     });
@@ -557,12 +604,12 @@ describe("runWaves", () => {
     const result = await runWaves(
       [fresh.planned, canary.planned],
       login,
-      options({ provenVersions: ["6.49.23"], maxPreflightFailed: 1 }),
+      options({ proof: provenBook(["6.49.23"]), maxPreflightFailed: 1 }),
     );
     const states = Object.fromEntries(result.devices.map((d) => [d.nn, d.state]));
     expect(states).toEqual({ 2: "preflight-failed", 3: "upgraded" });
     expect(result.devices.find((d) => d.nn === 2)?.problems[0]).toMatch(
-      /6\.49\.24 hasn't come back healthy on any device yet \(proven: 6\.49\.23\)/,
+      /^6\.49\.24 on OmniTIK 5 PoE ac \(mipsbe\) \(or any mipsbe board\) isn't proven/,
     );
     expect(fresh.fake.reboots).toBe(0);
     // Once proven, it goes.
@@ -572,7 +619,7 @@ describe("runWaves", () => {
     const next = await runWaves(
       [later.planned],
       login,
-      options({ provenVersions: ["6.49.23", "6.49.24"] }),
+      options({ proof: provenBook(["6.49.23", "6.49.24"]) }),
     );
     expect(next.devices[0].state).toBe("upgraded");
   });
@@ -621,6 +668,196 @@ describe("runWaves", () => {
     expect(result.devices.find((d) => d.nn === 2)?.problems[0]).toMatch(/^not enough free memory/);
     expect(noRoom.fake.updateDownloaded).toBeNull(); // nothing downloaded to it
     expect(noRoom.fake.reboots + stray.fake.reboots).toBe(0);
+  });
+
+  // ── Proof per board class: canaries, the soak, the re-check ────────────
+
+  /** A clock that the run's waits move forward, 15 s a time. */
+  function fakeClock() {
+    let t = Date.now();
+    return {
+      now: () => new Date(t),
+      sleepMs: async (ms: number) => {
+        t += ms;
+      },
+    };
+  }
+
+  it("canaries, then waits for them to soak, re-checks them, then the rest, in one run", async () => {
+    const canary = await device(2, 1, nothingDownloaded, "canary");
+    const rest = await device(3, 2, nothingDownloaded);
+    const fake = fakeClock();
+    const lines: string[] = [];
+    const saved: number[] = [];
+    const book = new ProofBook(3600); // an hour's soak
+    const result = await runWaves(
+      [canary.planned, rest.planned],
+      login,
+      options({
+        proof: book,
+        now: fake.now,
+        sleepMs: async (ms) => {
+          await fake.sleepMs(ms);
+          canary.fake.bootedAt -= ms; // the soak passes for the canary too
+        },
+        log: (line) => lines.push(line),
+        onProgress: (r) => saved.push(r.devices.length),
+      }),
+    );
+    expect(result.stopReason).toBe("");
+    expect(result.devices.map((d) => [d.nn, d.state])).toEqual([
+      [2, "upgraded"],
+      [3, "upgraded"],
+    ]);
+    const log = lines.join("\n");
+    expect(log).toMatch(
+      /Wave 2: waiting until .* for the canaries \(6\.49\.23 on OmniTIK 5 PoE ac \(mipsbe\)\) to soak.*pnpm stop:fleet-upgrade/,
+    );
+    expect(log).toMatch(/Re-checking 1 device\(s\) that came back on 6\.49\.23/);
+    expect(log).toMatch(/still healthy NN 2 /);
+    expect(result.rechecks).toMatchObject([{ host: "10.69.0.2", release: "6.49.23", ok: true }]);
+    // The canary's result was saved before the wait: an interrupted run keeps it.
+    expect(saved[0]).toBe(1);
+    // The rest went only after the canary's re-check.
+    expect(log.indexOf("still healthy")).toBeLessThan(log.indexOf("Wave 2: 1 devices — preflight"));
+    expect(canary.fake.commands.lastIndexOf("/system resource print")).toBeGreaterThan(
+      canary.fake.commands.indexOf("/system reboot"),
+    );
+  });
+
+  it("a re-check fails on any of: another version, a reboot since, no OSPF, no internet", async () => {
+    const backAt = Date.now() - 2 * 3600_000;
+    const cases: [string, (fake: FakeRouterOs) => void, RegExp | null][] = [
+      ["healthy", () => {}, null],
+      [
+        "downgraded",
+        (f) => {
+          f.version = "6.49.18 (long-term)";
+        },
+        /now on 6\.49\.18/,
+      ],
+      [
+        "rebooted",
+        (f) => {
+          f.bootedAt = Date.now() - 600_000;
+        },
+        /rebooted since: up 10 min/,
+      ],
+      [
+        "no OSPF",
+        (f) => {
+          f.ospfNeighbors = "";
+        },
+        /no OSPF neighbour in Full/,
+      ],
+      [
+        "no internet",
+        (f) => {
+          f.internet = false;
+        },
+        /no internet from the device/,
+      ],
+    ];
+    let nn = 40;
+    for (const [what, setup, problem] of cases) {
+      const { fake } = await device(++nn, 1, (f) => {
+        f.version = "6.49.23 (long-term)";
+        f.bootedAt = backAt - 60_000;
+        setup(f);
+      });
+      const record = evidence({
+        host: `10.69.0.${nn}`,
+        nn,
+        backAt,
+        hadOspf: true,
+        internet: [{ from: "device", host: `10.69.0.${nn}` }],
+      });
+      const c = await recheckDevice(record, record.keys.board, "r1", login, options());
+      expect([what, c.ok]).toEqual([what, problem === null]);
+      if (problem) expect(c.problems.join("; ")).toMatch(problem);
+      expect(fake.reboots).toBe(0); // a re-check only looks
+    }
+  });
+
+  it("stops the run when a canary fails its re-check after the soak", async () => {
+    const canary = await device(2, 1, nothingDownloaded, "canary");
+    const rest = await device(3, 2, nothingDownloaded);
+    const fake = fakeClock();
+    const result = await runWaves(
+      [canary.planned, rest.planned],
+      login,
+      options({
+        proof: new ProofBook(3600),
+        now: fake.now,
+        sleepMs: async (ms) => {
+          await fake.sleepMs(ms);
+          canary.fake.bootedAt = Date.now(); // it keeps rebooting by itself during the soak
+        },
+      }),
+    );
+    expect(result.stopReason).toMatch(
+      /canary re-check failed: 6\.49\.23 on OmniTIK 5 PoE ac \(mipsbe\) isn't proven \(NN 2 10\.69\.0\.2: rebooted since/,
+    );
+    expect(result.rechecks).toMatchObject([{ host: "10.69.0.2", ok: false }]);
+    expect(rest.fake.reboots).toBe(0);
+    expect(rest.fake.updateDownloaded).toBeNull();
+  });
+
+  it("the stop file (or Ctrl-C) calls off the rest while the canaries soak", async () => {
+    const canary = await device(2, 1, nothingDownloaded, "canary");
+    const rest = await device(3, 2, nothingDownloaded);
+    const fake = fakeClock();
+    let stop = false;
+    const result = await runWaves(
+      [canary.planned, rest.planned],
+      login,
+      options({
+        proof: new ProofBook(3600),
+        now: fake.now,
+        sleepMs: async (ms) => {
+          await fake.sleepMs(ms);
+          stop = true;
+        },
+        shouldStop: () => stop,
+      }),
+    );
+    expect(result.stopReason).toMatch(/while the canaries soaked/);
+    expect(canary.fake.reboots).toBe(1);
+    expect(rest.fake.commands).toEqual([]);
+  });
+
+  it("goes straight away on a class proven in an earlier round; leaves out one never proven", async () => {
+    const known = await device(2, 1, nothingDownloaded);
+    const stranger = await device(3, 1, nothingDownloaded);
+    Object.assign(stranger.planned, { boardName: "hAP ac^2", architecture: "arm" });
+    const result = await runWaves(
+      [known.planned, stranger.planned],
+      login,
+      options({ proof: provenBook(["6.49.23"]) }),
+    );
+    expect(result.stopReason).toBe("");
+    expect(result.devices.map((d) => [d.nn, d.state])).toEqual([
+      [2, "upgraded"],
+      [3, "not-downloaded"],
+    ]);
+    expect(result.devices[1].problems.join()).toMatch(
+      /6\.49\.23 on hAP ac\^2 \(arm\) \(or any arm board\) isn't proven/,
+    );
+    expect(stranger.fake.updateDownloaded).toBeNull();
+  });
+
+  it("a board nobody has upgraded yet goes on its architecture's proof, noted", async () => {
+    const hub = await device(2, 1, nothingDownloaded);
+    Object.assign(hub.planned, { boardName: "CCR2004-1G-12S+2XS" });
+    const result = await runWaves(
+      [hub.planned],
+      login,
+      options({ proof: provenBook(["6.49.23"]) }),
+    );
+    expect(result.devices[0].state).toBe("upgraded");
+    expect(result.devices[0].notes).toContain(
+      "no device of its board has taken 6.49.23: proven on its architecture",
+    );
   });
 
   // ── The compromise check, right before the reboot ──────────────────────
@@ -762,12 +999,12 @@ describe("runWaves", () => {
     const result = await runWaves(
       [a.planned, b.planned],
       login,
-      options({ provenVersions: ["6.49.22"] }),
+      options({ proof: provenBook(["6.49.22"]) }),
     );
     expect(result.stopReason).toBe("");
     expect(result.devices.map((d) => d.state)).toEqual(["not-downloaded", "not-downloaded"]);
     expect(result.devices[0].problems.join()).toMatch(
-      /long-term offers 6\.49\.23: hasn't come back healthy on any device yet \(proven: 6\.49\.22\); .*--allow-unproven-release; nothing downloaded/,
+      /long-term offers 6\.49\.23: 6\.49\.23 on OmniTIK 5 PoE ac \(mipsbe\) \(or any mipsbe board\) isn't proven: no device of its kind .*--allow-unproven-release\); nothing downloaded/,
     );
     expect([a.fake.updateDownloaded, b.fake.updateDownloaded]).toEqual([null, null]);
     expect([a.fake.reboots, b.fake.reboots]).toEqual([0, 0]);
@@ -1672,83 +1909,6 @@ describe("runWaves", () => {
       ]),
     );
     expect(loadKnownMoves(path.join(fleetData, "missing"))).toEqual(new Map());
-  });
-
-  it("gates later nights on the canaries' recorded results", () => {
-    const fleetData = mkdtempSync(path.join(tmpdir(), "fleet-data-"));
-    const plan = {
-      devices: [
-        { host: "10.69.0.2", nn: 2, phase: "canary" },
-        { host: "10.69.0.3", nn: 3, phase: "canary" },
-        { host: "10.69.0.4", nn: 4, phase: "automatic" },
-      ],
-    } as unknown as UpgradePlan;
-    const write = (name: string, devices: object[], mode = "reboot") => {
-      mkdirSync(path.join(fleetData, name));
-      writeFileSync(
-        path.join(fleetData, name, "results.json"),
-        JSON.stringify({
-          planPath: "",
-          mode,
-          result: { devices, stoppedAt: null, stopReason: "" },
-        }),
-      );
-    };
-
-    // Nothing recorded yet: both canaries are missing.
-    const nothing = checkCanaryGate(plan, fleetData);
-    expect(nothing.canaries).toBe(2);
-    expect(nothing.problems).toHaveLength(2);
-    expect(nothing.problems[0]).toMatch(/no --reboot result yet/);
-
-    // A dry run doesn't count.
-    write(
-      "upgrade-20261108-030000-dry-run",
-      [{ host: "10.69.0.2", state: "dry-run-ok", problems: [], notes: [] }],
-      "dry-run",
-    );
-    expect(checkCanaryGate(plan, fleetData).problems).toHaveLength(2);
-
-    // One came back, one failed.
-    write("upgrade-20261109-030000-reboot", [
-      {
-        host: "10.69.0.2",
-        state: "upgraded",
-        problems: [],
-        notes: [],
-        warnings: ["management address moved"],
-      },
-      { host: "10.69.0.3", state: "failed", problems: ["no internet"], notes: [] },
-    ]);
-    const failed = checkCanaryGate(plan, fleetData);
-    expect(failed.problems).toEqual(["NN 3 10.69.0.3: failed (no internet)"]);
-    expect(failed.warnings).toEqual(["NN 2 10.69.0.2: management address moved"]);
-
-    // The latest result for each canary wins; warnings don't close the gate.
-    write("upgrade-20261110-030000-reboot", [
-      {
-        host: "10.69.0.3",
-        state: "upgraded",
-        problems: [],
-        notes: [],
-        after: { version: "6.49.23 (long-term)" },
-      },
-    ]);
-    expect(checkCanaryGate(plan, fleetData)).toMatchObject({
-      problems: [],
-      warnings: ["NN 2 10.69.0.2: management address moved"],
-      // The version pin: releases devices came back healthy on.
-      provenVersions: ["6.49.23"],
-    });
-
-    // A plan without canaries has nothing to wait for.
-    const noCanaries = { devices: plan.devices.slice(2) } as unknown as UpgradePlan;
-    expect(checkCanaryGate(noCanaries, fleetData)).toEqual({
-      canaries: 0,
-      problems: [],
-      warnings: [],
-      provenVersions: ["6.49.23"],
-    });
   });
 
   it("checks internet from the device, and from the node's router for a bridged SXT", async () => {

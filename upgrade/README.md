@@ -7,12 +7,14 @@ lose internet at once. These tools were built for the September 2026 CVEs and re
 |---|---|---|
 | Plan the waves | `pnpm plan:fleet-upgrade` | No. It doesn't connect to anything |
 | Download and reboot to install | `pnpm upgrade:fleet` | Only with `--reboot` |
+| Call off a run, from anywhere | `pnpm stop:fleet-upgrade` | No. Runs stop at their next safe point |
 | Check or undo a download (troubleshooting) | `pnpm stage:fleet-upgrade` | Only with `--download` / `--cancel` / `--remove-uploads` |
 | Check afterwards | `pnpm check:fleet-upgrade` | No. It runs prints, plus a ping from each device |
 
 The plan sorts devices into four **phases**:
 
-- **canary:** a small sample, upgraded first.
+- **canary:** a small sample, upgraded first. They prove each new release on each board class (see
+  [Proof](#proof-per-release-and-board-class)).
 - **automatic:** most of the fleet, in parallel waves.
 - **attended:** big hubs, one at a time, with a person at the terminal (confirming each one, or once
   with `--attended-continuous`).
@@ -51,14 +53,17 @@ else made the plan, re-plan.
 **4. One operator per round.** Each person's results stay on their own machine, in `data/` (or
 `FLEET_DATA_DIR`). The runner reads its safety state from there:
 
-- the **canary gate**: which canaries came back healthy;
-- the **version pin**: which releases have come back healthy anywhere;
+- the **proof**: which releases came back healthy, soaked and were re-checked, on which board classes (every
+  `upgrade-*-reboot/results.json`);
+- the **stop file** and the **status file** (see [Stopping a run](#stopping-a-run-and-its-status));
 - where DHCP devices moved to, and the host keys the survey recorded.
 
-Someone else's machine doesn't have any of that. Their runner would find the canary gate closed and no
-release proven. Don't get past that with `--canary-override` or `--allow-unproven-release`: those exist for
-a different situation. So run a round from start to finish on one machine, by one person. To hand a round
-over, copy the whole data directory (and `known-hosts.json`, if `FLEET_KNOWN_HOSTS` points elsewhere) to
+Someone else's machine doesn't have any of that. Their runner would find no release proven and start over
+with canaries, and a stop written on one machine doesn't reach a run on another. Don't get past missing
+proof with `--allow-unproven-release`: that exists for a different situation. So run a round from start to
+finish from one data directory: one person's machine, or a shared server that everyone logs in to (the
+easiest way to let several volunteers watch and stop a run). To hand a round over, copy the whole data
+directory (and `known-hosts.json`, if `FLEET_KNOWN_HOSTS` points elsewhere) to
 the next person's `FLEET_DATA_DIR`. They also need the same `FLEET_MGMT_NN`, or a new plan.
 
 ## Runbook
@@ -90,37 +95,44 @@ nights and waves. Read it first, or pass `--plan <old stamp>` to keep going with
 ### 1. Dry run
 
 ```bash
-pnpm upgrade:fleet --phase canary      # preflight, baselines and config backups; downloads and reboots nothing
+pnpm upgrade:fleet --phase canary,automatic   # preflight, baselines and config backups; downloads and reboots nothing
 ```
 
 There's no separate download step. The runner downloads each wave's release right before rebooting that
 wave, and cancels the download on any device it then doesn't reboot. So nothing sits downloaded, waiting to
 install on some other reboot (a power cut, the watchdog, the `low-memory.reboot` script). See "Runner" below.
 
-### 2. Canary night
+### 2. Canaries, then the rest: one command
 
 ```bash
-pnpm upgrade:fleet --phase canary --reboot
+pnpm upgrade:fleet --phase canary,automatic --reboot
 ```
 
-### 3. Main nights
+This one command runs for about a day:
+
+1. It waits for the window (03:00–06:00) and reboots the canaries (wave 0).
+2. It waits for them to soak: `--soak-hours` (default 20) after they came back, then the next window. That's
+   normally the following night. The log and the status file say until when. **This is your time to call
+   off the rest:** look at the canaries, and if anything is wrong, `pnpm stop:fleet-upgrade --reason "..."`.
+3. In the next window it re-checks the canaries (still on the release, not rebooted since, OSPF and
+   internet as after the upgrade), then goes on with the automatic waves. A failed re-check stops the run.
+4. The window closes at 06:00: the run stops there ("outside the window"). Rerun the same command the next
+   evening. Upgraded devices are skipped, the proof is already there, and it carries on with the waves left.
+
+Run it somewhere that stays up for a day: a shared server, in `tmux` or `screen`, is best. On a Mac:
+`caffeinate -i pnpm upgrade:fleet ...`. If it's interrupted (a crash, a closed laptop), rerun the same
+command: `results.json` is written after every wave, so nothing it did is lost. If the canaries' soak is
+already over, it re-checks them and carries on.
+
+### 3. The attended night
 
 ```bash
-pnpm upgrade:fleet --phase automatic --reboot
-pnpm upgrade:fleet --phase attended --reboot     # its own night; read "The attended night" first
+pnpm upgrade:fleet --phase attended --reboot     # read "The attended night" first
 pnpm upgrade:fleet --phase attended --reboot --attended-continuous   # the same, asking once
 ```
 
-These refuse to run until every canary has an `upgraded` result from a `--reboot` run (the **canary gate**).
-`--canary-override "reason"` bypasses the gate, and the reason is recorded in `results.json`.
-
-They also only reboot into a release some device has already come back healthy on, in any earlier `--reboot`
-run (the **version pin**). If MikroTik ships a new release on the channel mid-rollout, it isn't downloaded:
-those devices are left out (`not-downloaded`) until a canary has taken it. `--allow-unproven-release
-"reason"` lifts the pin.
-
-Started before the window (03:00–06:00), a run waits for it to open. To keep a Mac awake while it waits:
-`caffeinate -i pnpm upgrade:fleet ...`.
+Attended devices also need their release proven on their board class. By now it normally is, through the
+canaries and automatic waves.
 
 ### 4. Afterwards
 
@@ -297,9 +309,10 @@ into another channel's download. The summary lists which releases are waiting on
 
 | What | Command |
 |---|---|
-| Dry run | `pnpm upgrade:fleet --phase canary` |
-| Reboot a phase | `pnpm upgrade:fleet --phase canary --reboot` |
-| Start early and wait for the window (Mac stays awake) | `caffeinate -i pnpm upgrade:fleet --phase canary --reboot` |
+| Dry run | `pnpm upgrade:fleet --phase canary,automatic` |
+| Canaries, the soak, then the rest | `pnpm upgrade:fleet --phase canary,automatic --reboot` |
+| The same, Mac stays awake | `caffeinate -i pnpm upgrade:fleet --phase canary,automatic --reboot` |
+| A shorter soak (hours) | `pnpm upgrade:fleet --phase canary,automatic --reboot --soak-hours 6` |
 | One wave, asking first | `pnpm upgrade:fleet --wave 12 --reboot --confirm` |
 
 For each wave, the runner:
@@ -312,9 +325,9 @@ For each wave, the runner:
    under `SIGNS OF COMPROMISE`, exit code 3. The rest of the run carries on. If its users or log can't be
    read, preflight fails. With nothing downloaded yet, the stager's check must find room for the download
    (RAM on RAM-disk devices). A patched release already downloaded from our channel (`--channel`, default
-   `long-term`) is used, if it passes the version pin. It saves the config export, and `--binary-backup` also
-   saves a binary backup. It then records a baseline: OSPF neighbours, running interfaces, wireless peers,
-   internet pings, and every enabled package.
+   `long-term`) is used, if its release is proven for the device's board class. It saves the config export,
+   and `--binary-backup` also saves a binary backup. It then records a baseline: OSPF neighbours, running
+   interfaces, wireless peers, internet pings, and every enabled package.
    - A device that fails preflight is left out of the wave. If more than 20% of the wave can't be reached
      at all (no SSH session, or a command timed out; `--max-preflight-failed`), the run stops and names
      them. Devices that answer but aren't ready (no room for the download, wrong identity, a `.npk`
@@ -323,8 +336,8 @@ For each wave, the runner:
      as failures.
 2. **Downloads**, after any prompt, right before the reboot. The stager's per-device code checks again,
    checks for updates on our channel, and downloads the patched release it offers. Outside the canary phase,
-   that release must pass the version pin, or nothing is downloaded. A device whose download doesn't happen
-   is `not-downloaded`: left out, not a failure. If more than `--max-preflight-failed` of the downloads fail
+   that release must be proven on the device's board class ([Proof](#proof-per-release-and-board-class)), or
+   nothing is downloaded. A device whose download doesn't happen is `not-downloaded`: left out, not a failure. If more than `--max-preflight-failed` of the downloads fail
    outright, the run stops (MikroTik's update server, or the path to it).
 3. **Reboots** every device that has its download, all at once.
 4. **Waits for each device to come back** on the downloaded release (`--reboot-timeout`, default 900 s).
@@ -355,12 +368,53 @@ For each wave, the runner:
 Other behaviour:
 
 - **Time window:** waves only start between 03:00 and 06:00 (`--window`; skip it with `--ignore-window`). A
-  run started before the window waits for it to open (up to 12 hours). The window is checked again after
-  each prompt and after the downloads, so nothing is rebooted after the window closes.
-- **Ctrl-C** once is a safe stop. A wave that's already rebooting is finished and checked, then the run stops.
+  run started before the window waits for it to open (up to 12 hours), and after a soak it waits for the next
+  window. The window is checked again after each prompt and after the downloads, so nothing is rebooted
+  after the window closes.
+- **Ctrl-C** once is a safe stop (so is `pnpm stop:fleet-upgrade`). A wave that's already rebooting is finished and checked, then the run stops.
   Pressing it again quits immediately. Devices already rebooted still upgrade, but nothing checks them, so run
   `pnpm check:fleet-upgrade` afterwards. Quitting during the downloads can leave downloads behind: cancel
   them with `pnpm stage:fleet-upgrade` (same selection) `--cancel`.
+
+## Proof per release and board class
+
+Outside the canary phase, a device only gets a release that's **proven** on its board class, e.g. "OmniTIK 5
+PoE ac (mipsbe)". Proven means: devices of that class came back healthy on that release in a `--reboot` run,
+at least `--soak-hours` (default 20) ago, and the latest re-check of them passed. The proof comes from every
+earlier `--reboot` run in the data directory, whatever plan it used. So a release proven last week is still
+proven: a new plan doesn't need new canaries for it.
+
+- **Soaking:** devices came back on it less than the soak ago. A wave that needs it waits (see the runbook).
+- **Re-check:** soaked, not re-checked yet, or the last re-check failed. Right before the first wave that
+  needs it, the runner re-checks the oldest few (up to 5): still on the release, not rebooted since (no crash
+  or watchdog), an OSPF neighbour in Full if it had one, internet from every path that worked after the
+  upgrade. Unreachable is a failure. Any failure stops the run, and the next run re-checks again.
+- **Proven:** the latest re-check passed.
+- **Nothing yet:** no device of that board has taken the release. Then its architecture ("mipsbe") counts,
+  through any board on it. The run notes that ("proven on its architecture"). With nothing on the
+  architecture either, the device is left out (`not-downloaded`).
+
+Proof is per release. If MikroTik ships a new release on the channel mid-rollout, devices that would get it
+are left out (or the run waits for it to soak, if this run's canaries took it) until it's proven.
+`--allow-unproven-release "reason"` lifts the check for a run; the reason is recorded in `results.json`.
+
+The runner prints each class's proof at the start. To make the plan's canaries cover every class, the planner
+picks one per board class before a second from any.
+
+## Stopping a run, and its status
+
+```bash
+pnpm stop:fleet-upgrade --reason "NN227 lost a radio after the canary night"
+pnpm stop:fleet-upgrade --clear      # allow runs again
+```
+
+The stop writes `STOP-upgrade.txt` in the data directory. Every runner on that data directory checks for it
+before each wave, while it waits (for the soak or the window), and between attended devices, and stops there.
+A wave already rebooting is finished and checked first, as with Ctrl-C. The file stays until it's cleared,
+so no new `--reboot` run starts either.
+
+A `--reboot` run keeps `upgrade-status.txt` in the data directory up to date: what it's doing or waiting for,
+and until when. Its folder's `results.json` is written after every wave.
 
 ## Tests
 
