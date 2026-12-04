@@ -3,17 +3,17 @@
 `pnpm audit:fleet` is read-only. It looks for signs that a device has been compromised, using only prints and
 exports ([`audit-ssh.ts`](audit-ssh.ts)).
 
-RouterOS keeps its logs in RAM, so a reboot erases the evidence. The upgrade runner (`pnpm upgrade:fleet`)
-takes care of that itself. Right before rebooting each device, it saves the device's log and runs this audit's
-critical checks (from [`lib/compromise.ts`](../lib/compromise.ts)). It won't reboot a device that shows any of
-them. So you don't need to audit before an upgrade. Run the full audit afterwards, or any time, for the rest
-(unknown users, rare scripts and scheduler entries, open services). Before rebooting devices some other way,
-run it first.
+You don't need it before an upgrade. Right before each reboot, the upgrade runner saves the device's log (a
+reboot clears it) and runs this audit's critical checks ([`lib/compromise.ts`](../lib/compromise.ts)). Before
+rebooting devices any other way, run the audit first.
+
+Audit every device in the newest survey:
 
 ```bash
-pnpm audit:fleet                  # every device in the newest survey
-pnpm audit:fleet --nn 227,1934    # only some
+pnpm audit:fleet
 ```
+
+Only some devices: `pnpm audit:fleet --nn 227,1934`.
 
 | Level | What it flags |
 |---|---|

@@ -3,33 +3,34 @@
 Tools for surveying NYC Mesh's MikroTik fleet and changing it safely over SSH: RouterOS upgrades, and a few
 fleet-wide config fixes.
 
-- Tools that change devices are read-only by default. They change something only when you pass an explicit flag.
-- Every run writes what it did to `data/`.
-- Each tool can send only a fixed list of commands, all in one file you can read
+- **Read-only by default.** Nothing on a device changes unless you pass an explicit flag.
+- **Fixed commands.** Each tool can send only a fixed list of commands, all in one file
   ([Device access](#device-access)).
-- Tests run against a fake RouterOS (`lib/routeros/fake-routeros.ts`).
+- **Host keys checked.** Credentials go only to devices whose host key the survey recorded
+  ([SSH host keys](#ssh-host-keys)).
+- **Everything recorded.** Every run writes what it did to `data/`.
 
 | Folder | What it does | Changes devices? |
 |---|---|---|
-| [`survey/`](survey/README.md) | Inventories every MikroTik reachable through OSPF, and records SSH host keys. Every other tool starts from this. Includes a vulnerability report. | No |
-| [`audit/`](audit/README.md) | Looks for signs of compromise: rogue users, exploit log lines, unusual scripts | No |
-| [`upgrade/`](upgrade/README.md) | Upgrades RouterOS in planned waves: plan, stage, reboot, check | Only with `--download` / `--cancel` / `--reboot` |
-| [`fixes/`](fixes/README.md) | Fixes one config problem each: `meshaddr-accept`, `bridge-filters`, `graphing` | Only with `--apply` |
+| [`survey/`](survey/README.md) | Inventories every reachable MikroTik and records SSH host keys. Every other tool starts from this | No |
+| [`upgrade/`](upgrade/README.md) | Upgrades RouterOS in planned waves | Only with `--reboot` |
+| [`audit/`](audit/README.md) | Looks for signs of compromise | No |
+| [`fixes/`](fixes/README.md) | Fixes one config problem each | Only with `--apply` |
 | `doctor/` | Checks this machine's setup | No |
 | `lib/` | Shared code. `lib/routeros/` is the only code that opens SSH connections | — |
 
-## Quick start
+## Setup
 
-You need Node 22.6 or later (it runs the `.ts` files directly, with no build step), pnpm, and a machine on the
-mesh. Run every command from the repo root. Every tool takes `--help`.
+You need Node 22.6 or later, pnpm, and a machine on the mesh. Run every command from the repo root. Every tool
+takes `--help`.
+
+Install the dependencies:
 
 ```bash
-pnpm install             # then create .env (below)
-pnpm check:setup         # checks Node, .env, mesh access, OSPF source, host keys; changes nothing
-pnpm survey:fleet        # run this first on any new machine
+pnpm install
 ```
 
-`.env` is git-ignored. Settings left blank or commented out are optional or have defaults:
+Create `.env` (git-ignored). Settings that are commented out are optional or have defaults:
 
 ```bash
 MIKROTIK_SSH_USER=
@@ -48,20 +49,35 @@ MESHDB_API_TOKEN=            # read-only; skip with --no-meshdb
 # FLEET_KNOWN_HOSTS=data/known-hosts.json   per person; don't copy someone else's
 ```
 
+Check the setup (changes nothing):
+
+```bash
+pnpm check:setup
+```
+
+Survey the fleet, so the tools have devices and host keys to work from:
+
+```bash
+pnpm survey:fleet
+```
+
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `pnpm check:setup` | Check this machine's setup (`--offline` skips the LSDB check). Same as `pnpm run doctor`, but plain `pnpm doctor` runs pnpm's own command |
-| `pnpm survey:fleet` | [Survey the fleet](survey/README.md) |
-| `pnpm vuln-report data/<stamp>` | [List vulnerable devices](survey/README.md#vulnerability-report) |
-| `pnpm audit:fleet` | [Compromise audit](audit/README.md) |
-| `pnpm plan:fleet-upgrade` / `upgrade:fleet` / `check:fleet-upgrade` / `stop:fleet-upgrade` (and `stage:fleet-upgrade` to check or undo a download) | [Upgrade](upgrade/README.md) |
+| `pnpm check:setup` | Checks this machine's setup (`--offline` skips the LSDB check) |
+| `pnpm survey:fleet` | [Surveys the fleet](survey/README.md) |
+| `pnpm vuln-report data/<stamp>` | [Lists vulnerable devices](survey/README.md#vulnerability-report) |
+| `pnpm plan:fleet-upgrade` | [Plans the upgrade waves](upgrade/README.md) |
+| `pnpm upgrade:fleet` | [Runs the upgrade](upgrade/README.md) |
+| `pnpm check:fleet-upgrade` | [Checks devices after the upgrade](upgrade/README.md) |
+| `pnpm stop:fleet-upgrade` | [Stops a running upgrade](upgrade/README.md) |
+| `pnpm stage:fleet-upgrade` | [Checks or cancels a download (troubleshooting)](upgrade/README.md#troubleshooting-downloads) |
+| `pnpm audit:fleet` | [Runs the compromise audit](audit/README.md) |
 | `pnpm fix:meshaddr-accept` / `fix:bridge-filters` / `fix:graphing` | [Config fixes](fixes/README.md) |
-| `pnpm test` / `typecheck` / `lint` | Check the code |
+| `pnpm test` / `typecheck` / `lint` | Checks the code |
 
-Tools warn when the survey or plan they start from is over 7 days old. They still run, so check that it's the
-data you mean to use.
+Tools warn when the survey or plan they start from is more than 7 days old.
 
 ## Where the data comes from
 
@@ -72,7 +88,7 @@ data you mean to use.
 | MeshDB | survey (to skip supernodes and POPs), planner (active installs) | `MESHDB_API_TOKEN` |
 | UISP (optional) | planner (counts routerless nodes under their AP's node; stations and radio links for its layer-2 model) | `UISP_*` |
 | RouterOS exports | planner (its layer-2 model: bridges, VLANs, APs) | Saved by `survey:fleet` under `data/` |
-| RouterOS releases | stager | Each device downloads from MikroTik with RouterOS's own updater (`/system package update`) |
+| RouterOS releases | upgrade runner, stager | Each device downloads from MikroTik with RouterOS's own updater |
 
 ## Device access
 
@@ -84,20 +100,22 @@ command line is ever put into a command.
 | [`lib/routeros/readonly-ssh.ts`](lib/routeros/readonly-ssh.ts) | Prints and exports (survey, LSDB). RouterOS 6 exports use `hide-sensitive` |
 | [`audit/audit-ssh.ts`](audit/audit-ssh.ts) | Prints and exports |
 | [`upgrade/check-ssh.ts`](upgrade/check-ssh.ts) | Prints, and 3 pings each to 1.1.1.1 and 8.8.8.8 |
-| [`upgrade/staging-ssh.ts`](upgrade/staging-ssh.ts) | Prints. Lists, uploads, reads back or deletes RouterOS `.npk` packages |
-| [`upgrade/upgrade-ssh.ts`](upgrade/upgrade-ssh.ts) | Prints, pings, `/export`, `/system backup save`, `/system reboot`. **The only module that can reboot** |
+| [`upgrade/staging-ssh.ts`](upgrade/staging-ssh.ts) | Prints. Sets the update channel (`long-term` or `stable`), checks for updates, downloads, cancels. Lists and deletes `.npk` files |
+| [`upgrade/upgrade-ssh.ts`](upgrade/upgrade-ssh.ts) | Prints (including users and the log), pings, `/export`, `/system backup save`, `/system reboot`. **The only module that can reboot** |
 | [`fixes/*/*-ssh.ts`](fixes/README.md) | Prints, exports, pings. With `--apply`, that fix's change and its undo |
 
 ## SSH host keys
 
-Every tool checks a device's SSH host key **before** it sends any credentials. The keys are stored in your local filesystem in `data/known-hosts.json`.
+Every tool checks a device's SSH host key **before** sending credentials. Keys are kept in
+`data/known-hosts.json`.
 
-- **The survey records keys** the first time it reaches a device (trust on first use).
-- **Every other tool requires a recorded key.** If a device has no recorded key, the tool skips it as
-  `unreachable` ("run `pnpm survey:fleet` first"). If the key has changed, it's an `error` and nothing is
-  sent. A changed key is what a replaced or reset device looks like. It is also what an impostor looks like.
-- **If a key changed for a good reason**, confirm why first, then accept the new key. The old fingerprint
-  is kept under `previous`:
+- **The survey records keys** the first time it reaches a device.
+- **Every other tool requires a recorded key.**
+  - A device with no recorded key is skipped as `unreachable`.
+  - A device whose key has changed is an `error`, and nothing is sent to it. A replaced or reset device
+    looks like this, but so does an impostor.
+- **If a key changed for a good reason**, confirm the reason, then accept the new key. The old one is kept
+  under `previous`:
 
   ```bash
   pnpm survey:fleet --nn 227 --accept-new-host-key 10.69.2.27
