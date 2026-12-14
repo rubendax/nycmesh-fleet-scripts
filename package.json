@@ -10,6 +10,7 @@
   "scripts": {
     "survey:fleet": "node --experimental-strip-types --disable-warning=ExperimentalWarning survey/fleet-survey.ts",
     "plan:fleet-upgrade": "node --experimental-strip-types --disable-warning=ExperimentalWarning upgrade/wave-planner.ts",
+    "diag:lsdb-churn": "node --experimental-strip-types --disable-warning=ExperimentalWarning upgrade/lsdb-churn.ts",
     "audit:fleet": "node --experimental-strip-types --disable-warning=ExperimentalWarning audit/audit-devices.ts",
     "stage:fleet-upgrade": "node --experimental-strip-types --disable-warning=ExperimentalWarning upgrade/stage-packages.ts",
     "upgrade:fleet": "node --experimental-strip-types --disable-warning=ExperimentalWarning upgrade/run-upgrade.ts",
