@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { InventoryDevice } from "../lib/inventory.ts";
-import { type Lsdb, buildTopology } from "../lib/ospf.ts";
+import { type Lsdb, type OspfTopology, buildTopology } from "../lib/ospf.ts";
 import { TEST_VERSIONS } from "./test-versions.ts";
 import {
   DEFAULT_OPTIONS,
@@ -511,5 +511,128 @@ describe("planUpgrade with the layer-2 model", () => {
     expect(find(out.devices, "10.69.0.3").wave).toBeLessThan(
       find(out.devices, "10.69.0.2").wave as number,
     );
+  });
+});
+
+describe("planUpgrade over an LSDB window (alsoTopologies)", () => {
+  // exit 1 ── 5 ── 7, exit 1 ── 6 ── 7 (6–7 is the backup that comes and goes), 7 ── 9 sometimes.
+  const lsdbOf = (links: [number, number][], exits: number[] = [1]): Lsdb => {
+    const nns = [...new Set(links.flat())];
+    const routers: Lsdb["areas"]["0.0.0.0"]["routers"] = {};
+    for (const nn of nns) {
+      routers[`10.69.0.${nn}`] = {
+        links: {
+          ...(exits.includes(nn) ? { external: [{ id: "0.0.0.0/0", metric: 0 }] } : {}),
+          router: links
+            .filter(([a, b]) => a === nn || b === nn)
+            .map(([a, b]) => ({ id: `10.69.0.${a === nn ? b : a}`, metric: 10 })),
+        },
+      };
+    }
+    return { areas: { "0.0.0.0": { routers } } } as Lsdb;
+  };
+  const base: [number, number][] = [
+    [1, 5],
+    [1, 6],
+    [5, 7],
+  ];
+  const up = buildTopology(lsdbOf([...base, [6, 7]]));
+  const down = buildTopology(lsdbOf(base));
+  const installs = new Map([
+    [1, 0],
+    [5, 1],
+    [6, 1],
+    [7, 4],
+    [9, 3],
+  ]);
+  const planOn = (topology: OspfTopology, alsoTopologies: OspfTopology[] = []) =>
+    planUpgrade({
+      devices: [router(5), router(6), router(7)],
+      topology,
+      alsoTopologies,
+      activeByNn: installs,
+      options: options({ attendedAbove: 3 }),
+    });
+
+  it("takes each device's worst outage over the window", () => {
+    // With the backup up, 5 cuts off nobody else; at the moment it's down, 5 cuts off 7.
+    expect(find(planOn(up).devices, "10.69.0.5")).toMatchObject({ phase: "automatic" });
+    const windowed = find(planOn(up, [down]).devices, "10.69.0.5");
+    expect(windowed.outageNnsWorstCase).toEqual([5, 7]);
+    expect(windowed).toMatchObject({ phase: "attended", outageInstallsWorstCase: 5 });
+  });
+
+  it("counts routers that are only there some of the time", () => {
+    const with9 = buildTopology(lsdbOf([...base, [7, 9]]));
+    expect(find(planOn(down).devices, "10.69.0.7").outageNnsWorstCase).toEqual([7]);
+    expect(find(planOn(down, [with9]).devices, "10.69.0.7").outageNnsWorstCase).toEqual([7, 9]);
+  });
+
+  it("says when a router was only there some of the time", () => {
+    const without6 = buildTopology(
+      lsdbOf([
+        [1, 5],
+        [5, 7],
+      ]),
+    );
+    expect(find(planOn(without6, [up]).devices, "10.69.0.6")).toMatchObject({
+      phase: "manual",
+      reason: expect.stringMatching(/throughout the planning window \(it came and went\)/),
+    });
+  });
+
+  it("keeps an exit core when its default route came and went", () => {
+    const sixIsExit = buildTopology(lsdbOf([...base, [6, 7]], [1, 6]));
+    expect(find(planOn(up).devices, "10.69.0.6").phase).toBe("automatic");
+    expect(find(planOn(up, [sixIsExit]).devices, "10.69.0.6")).toMatchObject({
+      phase: "attended",
+      attendedBecause: ["core"],
+    });
+  });
+
+  it("is unchanged by moments identical to the plan's topology", () => {
+    const strip = (p: ReturnType<typeof planOn>) => JSON.stringify(p);
+    expect(strip(planOn(up, [up, up]))).toBe(strip(planOn(up)));
+  });
+});
+
+describe("planUpgrade over an LSDB window: the runner's path", () => {
+  // Exits 1 and 2, the runner at NN 9, device 6. Up throughout: 9 ── 1 ── 6 ── 7, so rebooting
+  // 6 cuts 7 off. At one moment 7 ── 2 is up too: rebooting 6 then leaves 7 on the internet
+  // (through 2) but out of the runner's reach, and 2 with it.
+  const lsdbOf = (links: [number, number][]): Lsdb => {
+    const routers: Lsdb["areas"]["0.0.0.0"]["routers"] = {};
+    for (const nn of [...new Set(links.flat())]) {
+      routers[`10.69.0.${nn}`] = {
+        links: {
+          ...(nn === 1 || nn === 2 ? { external: [{ id: "0.0.0.0/0", metric: 0 }] } : {}),
+          router: links
+            .filter(([a, b]) => a === nn || b === nn)
+            .map(([a, b]) => ({ id: `10.69.0.${a === nn ? b : a}`, metric: 10 })),
+        },
+      };
+    }
+    return { areas: { "0.0.0.0": { routers } } } as Lsdb;
+  };
+  const always: [number, number][] = [
+    [9, 1],
+    [1, 6],
+    [6, 7],
+  ];
+
+  it("judges the runner's path at each moment, even for a router cut off at another", () => {
+    const plan = planUpgrade({
+      devices: [router(6)],
+      topology: buildTopology(lsdbOf(always)),
+      alsoTopologies: [buildTopology(lsdbOf([...always, [7, 2]]))],
+      activeByNn: new Map([[7, 1]]),
+      options: options({ mgmtNns: [9] }),
+    });
+    const six = find(plan.devices, "10.69.0.6");
+    // 7 is cut off in the stable topology; at the other moment the runner loses 7 and 2 while
+    // they're on the internet. Both count.
+    expect(six.outageNnsWorstCase).toEqual([6, 7]);
+    expect(six.cutsOffManagement).toBe(2);
+    expect(six.attendedBecause).toEqual(expect.arrayContaining(["management-path"]));
   });
 });

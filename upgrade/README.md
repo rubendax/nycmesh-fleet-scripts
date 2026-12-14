@@ -22,8 +22,9 @@ pnpm survey:fleet
 pnpm plan:fleet-upgrade
 ```
 
-Read the plan it writes (`data/<stamp>/upgrade-plan-*.md`), especially the canaries, attended waves and
-warnings. Leave out anything that shouldn't go with `--exclude-nn` (or [`planner.json`](#plannerjson)) and
+It watches the OSPF LSDB for 15 minutes first, because mesh links come and go by the minute (see
+[The plan](#the-plan)). Read the plan it writes (`data/<stamp>/upgrade-plan-*.md`), especially the canaries,
+attended waves, warnings, and the links that came and went. Leave out anything that shouldn't go with `--exclude-nn` (or [`planner.json`](#plannerjson)) and
 plan again.
 
 **4. Dry run** (connects and checks; changes nothing):
@@ -111,6 +112,12 @@ which holds `results.json` (saved after every wave), `events.jsonl`, the saved c
 - **Order.** Downstream devices go before upstream ones, and radios before their router.
 - **Worst case.** Outages are worked out from the OSPF LSDB plus a layer-2 model of bridges, APs and VLANs.
   Where cabling is uncertain, the larger outage is assumed.
+- **Links that come and go.** The planner watches the LSDB for 15 minutes (a snapshot every 30 s) rather than
+  using one moment. Only links that stayed up throughout count as backup paths, and each device's outage is
+  the worst seen at any moment. A plan from one snapshot can rate a device as cutting off 2 installs when, a
+  minute later, it cuts off 80. The window is refused if most polls failed or the LSDB never updated (a stuck
+  source looks perfectly stable). Snapshots missing much of the mesh are left out. The snapshots are saved
+  next to the plan (`upgrade-plan-<stamp>-lsdb/`), so the plan can be made again with `--lsdb`.
 - **Attended.** Outages over 15 installs, core nodes, devices on your path, and NNs in `planner.json` all go
   one at a time.
 - **Canaries.** Leaf devices only, covering one board class before taking a second from any class.
@@ -323,7 +330,9 @@ give at least one filter, and when you give several, a device has to match all o
 | `--waves-per-night N` | 15 | Automatic waves per night |
 | `--attended-per-night N` | 6 | Attended waves per night |
 | `--inventory FILE` | newest survey | The survey's `inventory.json` |
-| `--lsdb FILE` | live | A saved LSDB instead of fetching it |
+| `--lsdb-window MIN` | 15 | How long to watch the LSDB before planning. `0` takes one snapshot (not for a real round) |
+| `--lsdb-interval SEC` | 30 | Seconds between LSDB polls |
+| `--lsdb PATH` | live | Plan on saved snapshots: a plan's `upgrade-plan-<stamp>-lsdb/` folder, an LSDB-churn folder, or LSDB JSON files. Repeat for several |
 | `--ospf-api-prefix URL` | `OSPF_API_PREFIX` | OSPF API base URL |
 | `--no-meshdb` | — | Don't fetch installs (every node counts as 1) |
 | `--no-uisp` | — | Don't use UISP |

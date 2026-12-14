@@ -47,6 +47,13 @@ import { gunzipSync, gzipSync } from "node:zlib";
 
 import { FLEET_DATA_DIR, REPO_ROOT } from "../lib/data-dir.ts";
 import { formatStamp, writeFileAtomic } from "../lib/files.ts";
+import {
+  type History,
+  type TopologyFacts,
+  histories,
+  stableLsdb,
+  topologyFacts,
+} from "../lib/lsdb-window.ts";
 import { MIN_ROUTERS, parseLsaDetail } from "../lib/lsdb.ts";
 import {
   DEFAULT_OSPF_API_PREFIX,
@@ -65,136 +72,6 @@ import type { UpgradePlan } from "./wave-planner.ts";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** OSPF's LSRefreshTime: an unchanged LSA is re-originated this often. */
 const LSA_REFRESH_SEC = 1800;
-
-// ── Topology facts ─────────────────────────────────────────────────────────
-
-/** "two-way": both ends list the link. "one-way": only one does (mid-flap, or stale LSA). */
-export type LinkState = "two-way" | "one-way";
-
-export interface TopologyFacts {
-  routers: Set<string>;
-  /** Routers announcing a default route. */
-  exits: Set<string>;
-  /**
-   * Adjacencies: "p2p <a> <b>" (a < b) between two routers, "net <prefix> <router>" for a
-   * router on a transit network.
-   */
-  links: Map<string, LinkState>;
-  /** Directed halves: "<r>><t>", "<r>>net:<prefix>", "net:<prefix>><r>". */
-  directed: Set<string>;
-  /** A hash of everything the planner's reachability reads (not metrics). */
-  hash: string;
-}
-
-export function topologyFacts(lsdb: Lsdb): TopologyFacts {
-  const area = lsdb.areas["0.0.0.0"];
-  const routers = new Set(Object.keys(area.routers));
-  const exits = new Set<string>();
-  const directed = new Set<string>();
-  for (const [r, router] of Object.entries(area.routers)) {
-    const links = router.links ?? {};
-    if ((links.external ?? []).some((e) => e.id === "0.0.0.0/0")) exits.add(r);
-    for (const l of links.router ?? []) directed.add(`${r}>${l.id}`);
-    for (const l of links.network ?? []) directed.add(`${r}>net:${l.id}`);
-  }
-  for (const [prefix, net] of Object.entries(area.networks ?? {})) {
-    for (const r of net.routers ?? []) directed.add(`net:${prefix}>${r}`);
-  }
-  const links = new Map<string, LinkState>();
-  for (const half of directed) {
-    const [from, to] = half.split(">") as [string, string];
-    let key: string;
-    let reverse: string;
-    if (from.startsWith("net:")) {
-      key = `net ${from.slice(4)} ${to}`;
-      reverse = `${to}>${from}`;
-    } else if (to.startsWith("net:")) {
-      key = `net ${to.slice(4)} ${from}`;
-      reverse = `${to}>${from}`;
-    } else {
-      key = from < to ? `p2p ${from} ${to}` : `p2p ${to} ${from}`;
-      reverse = `${to}>${from}`;
-    }
-    links.set(key, directed.has(reverse) ? "two-way" : "one-way");
-  }
-  const hash = createHash("sha1")
-    .update([...routers].sort().join(","))
-    .update("|")
-    .update([...exits].sort().join(","))
-    .update("|")
-    .update([...directed].sort().join(","))
-    .digest("hex")
-    .slice(0, 12);
-  return { routers, exits, links, directed, hash };
-}
-
-export interface History {
-  key: string;
-  /** Per snapshot: the state, or null when absent. */
-  states: (string | null)[];
-  /** State changes between consecutive snapshots. */
-  changes: number;
-}
-
-/** Everything that wasn't the same in every snapshot: links, routers and exits. */
-export function histories(facts: TopologyFacts[]): History[] {
-  const keys = new Set<string>();
-  for (const f of facts) {
-    for (const k of f.links.keys()) keys.add(k);
-    for (const r of f.routers) keys.add(`router ${r}`);
-    for (const r of f.exits) keys.add(`exit ${r}`);
-  }
-  const stateOf = (f: TopologyFacts, key: string): string | null => {
-    if (key.startsWith("router ")) return f.routers.has(key.slice(7)) ? "up" : null;
-    if (key.startsWith("exit ")) return f.exits.has(key.slice(5)) ? "up" : null;
-    return f.links.get(key) ?? null;
-  };
-  const out: History[] = [];
-  for (const key of keys) {
-    const states = facts.map((f) => stateOf(f, key));
-    let changes = 0;
-    for (let i = 1; i < states.length; i += 1) if (states[i] !== states[i - 1]) changes += 1;
-    if (changes > 0 || states.some((s) => s !== states[0])) out.push({ key, states, changes });
-  }
-  return out.sort((a, b) => b.changes - a.changes || a.key.localeCompare(b.key));
-}
-
-/**
- * The LSDB with only what was up in every snapshot: routers present throughout, adjacencies
- * two-way throughout, default routes announced throughout. The worst case a plan could make
- * from these snapshots (fewer paths, fewer exits, so bigger outages). Built on the last one.
- */
-export function stableLsdb(snapshots: Lsdb[]): Lsdb {
-  const facts = snapshots.map(topologyFacts);
-  const last = snapshots[snapshots.length - 1] as Lsdb;
-  const always = (pred: (f: TopologyFacts) => boolean) => facts.every(pred);
-  const twoWay = (key: string) => always((f) => f.links.get(key) === "two-way");
-  const area = last.areas["0.0.0.0"];
-  const routers: Lsdb["areas"]["0.0.0.0"]["routers"] = {};
-  for (const [r, router] of Object.entries(area.routers)) {
-    if (!always((f) => f.routers.has(r))) continue;
-    const links = router.links ?? {};
-    const exitThroughout = always((f) => f.exits.has(r));
-    routers[r] = {
-      links: {
-        router: (links.router ?? []).filter(
-          (l) => twoWay(r < l.id ? `p2p ${r} ${l.id}` : `p2p ${l.id} ${r}`) && l.id in area.routers,
-        ),
-        network: (links.network ?? []).filter((l) => twoWay(`net ${l.id} ${r}`)),
-        stubnet: links.stubnet ?? [],
-        external: (links.external ?? []).filter((e) => e.id !== "0.0.0.0/0" || exitThroughout),
-      },
-    };
-  }
-  const networks: NonNullable<Lsdb["areas"]["0.0.0.0"]["networks"]> = {};
-  for (const [prefix, net] of Object.entries(area.networks ?? {})) {
-    networks[prefix] = {
-      ...net,
-      routers: (net.routers ?? []).filter((r) => r in routers && twoWay(`net ${prefix} ${r}`)),
-    };
-  }
-  return { updated: last.updated, areas: { "0.0.0.0": { routers, networks } } };
-}
 
 // ── LSA sequence numbers (router reads) ────────────────────────────────────
 

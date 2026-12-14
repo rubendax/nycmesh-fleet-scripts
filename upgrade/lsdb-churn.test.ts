@@ -6,11 +6,8 @@ import {
   type RouterRead,
   WHOLE_FLEET_POLICY,
   checkWavesUnder,
-  histories,
   isIpv4,
   seqChurn,
-  stableLsdb,
-  topologyFacts,
 } from "./lsdb-churn.ts";
 import { TEST_VERSIONS } from "./test-versions.ts";
 import { upgradeNeed, upgradeTarget, validateVersionPolicy } from "./versions.ts";
@@ -46,57 +43,6 @@ function lsdb(links: [number, number][], oneWay: [number, number][] = []): Lsdb 
 
 const withBackup = lsdb(LINKS);
 const withoutBackup = lsdb(LINKS.filter(([a, b]) => !(a === 6 && b === 7)));
-const halfBackup = lsdb(
-  LINKS.filter(([a, b]) => !(a === 6 && b === 7)),
-  [[6, 7]],
-);
-
-describe("topologyFacts", () => {
-  it("pairs both halves of an adjacency", () => {
-    const f = topologyFacts(halfBackup);
-    expect(f.links.get("p2p 10.69.0.5 10.69.0.7")).toBe("two-way");
-    expect(f.links.get("p2p 10.69.0.6 10.69.0.7")).toBe("one-way");
-    expect(f.exits).toEqual(new Set(["10.69.0.1"]));
-  });
-
-  it("hashes topology, not metrics", () => {
-    const heavier = structuredClone(withBackup);
-    for (const r of Object.values(heavier.areas["0.0.0.0"].routers))
-      for (const l of r.links?.router ?? []) l.metric = 99;
-    expect(topologyFacts(heavier).hash).toBe(topologyFacts(withBackup).hash);
-    expect(topologyFacts(withoutBackup).hash).not.toBe(topologyFacts(withBackup).hash);
-  });
-});
-
-describe("histories", () => {
-  it("lists only what changed, with its timeline", () => {
-    const h = histories([withBackup, halfBackup, withoutBackup, withBackup].map(topologyFacts));
-    expect(h).toEqual([
-      {
-        key: "p2p 10.69.0.6 10.69.0.7",
-        states: ["two-way", "one-way", null, "two-way"],
-        changes: 3,
-      },
-    ]);
-  });
-});
-
-describe("stableLsdb", () => {
-  it("keeps only links two-way in every snapshot", () => {
-    const stable = stableLsdb([withBackup, halfBackup, withBackup]);
-    const f = topologyFacts(stable);
-    expect(f.links.has("p2p 10.69.0.6 10.69.0.7")).toBe(false);
-    expect(f.links.get("p2p 10.69.0.5 10.69.0.7")).toBe("two-way");
-    expect(f.exits.size).toBe(1);
-  });
-
-  it("drops an exit that wasn't announcing throughout", () => {
-    const noExit = structuredClone(withBackup);
-    const exit = noExit.areas["0.0.0.0"].routers["10.69.0.1"];
-    if (exit?.links) exit.links.external = [];
-    expect(topologyFacts(stableLsdb([withBackup, noExit])).exits.size).toBe(0);
-  });
-});
 
 describe("seqChurn", () => {
   const lsa = (originator: string, seq: string) => ({

@@ -47,7 +47,6 @@
  *   pnpm plan:fleet-upgrade --help
  */
 
-import { readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -65,6 +64,16 @@ import {
   routerKey,
   uispKey,
 } from "../lib/link-model.ts";
+import {
+  type LsdbSnapshot,
+  checkWindow,
+  collectLsdbWindow,
+  loadSnapshots,
+  saveWindow,
+  stableLsdb,
+  summarizeWindow,
+  topologyFacts,
+} from "../lib/lsdb-window.ts";
 import { fetchLiveLsdb } from "../lib/lsdb.ts";
 import {
   DEFAULT_OSPF_API_PREFIX,
@@ -94,6 +103,12 @@ import {
 } from "./versions.ts";
 
 const DEFAULT_FLEET_DATA = FLEET_DATA_DIR;
+/**
+ * How long the planner watches the LSDB, and how often. The OSPF API publishes about once a
+ * minute; 15 minutes saw most of the links that flap (2026-12-14 capture, upgrade/lsdb-churn.ts).
+ */
+const DEFAULT_LSDB_WINDOW_MIN = 15;
+const DEFAULT_LSDB_INTERVAL_SEC = 30;
 
 // ── Versions ──────────────────────────────────────────────────────────────
 // The thresholds are in versions.json; see versions.ts.
@@ -163,7 +178,18 @@ export const DEFAULT_OPTIONS: Omit<PlanOptions, "versions"> = {
 
 export interface PlanInput {
   devices: InventoryDevice[];
+  /**
+   * The mesh to plan on: with an LSDB window, its stable LSDB (only what was up throughout).
+   * Which routers can be placed, and whether they reach an exit and the runner, come from it.
+   */
   topology: OspfTopology;
+  /**
+   * The same mesh at the other moments of the LSDB window (one per distinct topology). A
+   * device's outage is the worst over these and `topology`: everything it cut off at any
+   * moment. It catches what the stable LSDB alone misses: routers that are only there some of
+   * the time, but are cut off by the device when they are.
+   */
+  alsoTopologies?: OspfTopology[];
   /** Active installs per NN. */
   activeByNn: Map<number, number>;
   /** Nodes without a router, keyed by NN, with the NN of the AP their station hangs off. */
@@ -248,10 +274,35 @@ export interface Wave {
   installsAtRisk: number;
 }
 
+/** The LSDB window a plan was made on (lib/lsdb-window.ts). */
+export interface PlanLsdbWindow {
+  /** How long the LSDB was watched (with --lsdb: from the first snapshot to the last). */
+  minutes: number;
+  from: string;
+  to: string;
+  /** Distinct snapshots, and distinct topologies among them. */
+  snapshots: number;
+  topologies: number;
+  sources: string[];
+  /** Adjacencies, routers and exits that weren't the same throughout. */
+  changedLinks: number;
+  changedRouters: number;
+  changedExits: number;
+  /** The links that changed most, by NN. */
+  topLinks: { link: string; changes: number; upShare: number }[];
+  /** Snapshots left out (partial LSDBs). */
+  dropped: string[];
+  /** Where the snapshots were saved (for --lsdb); null when they came from files. */
+  saved: string | null;
+}
+
 export interface UpgradePlan {
   generatedAt: string;
   inventory: string;
+  /** The newest LSDB snapshot's own timestamp. */
   lsdbUpdated: string;
+  /** The window of snapshots it was planned on. Absent in plans from before windows. */
+  lsdbWindow?: PlanLsdbWindow;
   installsSource: string;
   /** The layer-2 model the outages rest on; null when planned on the LSDB alone. */
   linkModel?: {
@@ -357,45 +408,95 @@ export function planUpgrade(
   const attendedNns = new Set(options.attendedNns ?? []);
   const coreNns = new Set(options.coreNns ?? []);
   const exitNns = new Set<number>();
-  for (const router of topology.routers.values()) {
+  // An exit at any moment of the window counts: one whose default route came and went isn't
+  // in the stable topology, but is still core.
+  for (const router of [topology, ...(input.alsoTopologies ?? [])].flatMap((t) => [
+    ...t.routers.values(),
+  ])) {
     if (router.isExit && router.nn !== null) exitNns.add(router.nn);
   }
   const note = (nn: number, fallback: string) => options.nnNotes?.[String(nn)] ?? fallback;
 
-  const toExit = createRouterReachability(topology);
-  const toExitWorst = createRouterReachability(topology, undefined, "to", { worstCase: true });
   const mgmtNns = new Set(options.mgmtNns);
-  const mgmtRouters = [...topology.routers.values()]
-    .filter((r) => r.nn !== null && mgmtNns.has(r.nn))
-    .map((r) => r.routerId);
-  if (mgmtNns.size > 0 && mgmtRouters.length === 0) {
+  // One view per moment of the LSDB window: the primary (stable) topology first.
+  const makeView = (t: OspfTopology) => {
+    const toExit = createRouterReachability(t);
+    const toExitWorst = createRouterReachability(t, undefined, "to", { worstCase: true });
+    const mgmtRouters = [...t.routers.values()]
+      .filter((r) => r.nn !== null && mgmtNns.has(r.nn))
+      .map((r) => r.routerId);
+    const mgmtReach = (worstCase: boolean) =>
+      mgmtRouters.length
+        ? {
+            to: createRouterReachability(t, mgmtRouters, "to", { worstCase }),
+            from: createRouterReachability(t, mgmtRouters, "from", { worstCase }),
+          }
+        : null;
+    const mgmt = { verified: mgmtReach(false), worst: mgmtReach(true) };
+    /** Routers the runner can manage: both directions between it and them work. */
+    const manageable = (outage: RebootOutage, worstCase = false) => {
+      const reach = worstCase ? mgmt.worst : mgmt.verified;
+      if (!reach) return null;
+      const there = reach.to(outage);
+      const back = reach.from(outage);
+      return new Set([...there].filter((id) => back.has(id)));
+    };
+    const nnsOf = (routers: Iterable<string>) => {
+      const nns = new Set<number>();
+      for (const id of routers) {
+        const nn = t.routers.get(id)?.nn;
+        if (nn != null) nns.add(nn);
+      }
+      return nns;
+    };
+    const nothingDown: RebootOutage = { routers: new Set() };
+    const connected = toExit(nothingDown);
+    const managedNow = manageable(nothingDown);
+    const connectedNns = nnsOf(connected);
+    /**
+     * At this moment, while `outage` is down: the routers that lose their way out (the down
+     * routers included), the routers only the runner loses, and the NNs that lose their way out.
+     */
+    const lose = (outage: RebootOutage, worstCase: boolean) => {
+      const still = (worstCase ? toExitWorst : toExit)(outage);
+      const cutOff = new Set<string>(outage.routers);
+      for (const id of connected) if (!still.has(id)) cutOff.add(id);
+      // Routers only the runner loses: still on the internet at this moment, but unreachable.
+      const mgmtLost = new Set<string>();
+      const managedStill = managedNow ? manageable(outage, worstCase) : null;
+      if (managedNow && managedStill) {
+        for (const id of managedNow) if (!managedStill.has(id) && !cutOff.has(id)) mgmtLost.add(id);
+      }
+      const stillNns = nnsOf(still);
+      const nns = new Set<number>();
+      for (const nn of connectedNns) if (!stillNns.has(nn)) nns.add(nn);
+      return { cutOff, mgmtLost, nns };
+    };
+    return { topology: t, mgmtRouters, connected, managedNow, lose };
+  };
+  const views = [topology, ...(input.alsoTopologies ?? [])].map(makeView);
+  const primary = views[0] as ReturnType<typeof makeView>;
+  if (mgmtNns.size > 0 && primary.mgmtRouters.length === 0) {
     warnings.push(
       `runner NN ${options.mgmtNns.join(",")} (FLEET_MGMT_NN / --mgmt-nn): no such router in the LSDB; ignored`,
     );
   }
-  const mgmtReach = (worstCase: boolean) =>
-    mgmtRouters.length
-      ? {
-          to: createRouterReachability(topology, mgmtRouters, "to", { worstCase }),
-          from: createRouterReachability(topology, mgmtRouters, "from", { worstCase }),
-        }
-      : null;
-  const mgmt = { verified: mgmtReach(false), worst: mgmtReach(true) };
-  /** Routers the runner can manage: both directions between it and them work. */
-  const manageable = (outage: RebootOutage, worstCase = false) => {
-    const reach = worstCase ? mgmt.worst : mgmt.verified;
-    if (!reach) return null;
-    const there = reach.to(outage);
-    const back = reach.from(outage);
-    return new Set([...there].filter((id) => back.has(id)));
-  };
-  const nothingDown: RebootOutage = { routers: new Set() };
-  const connected = toExit(nothingDown);
-  const managedNow = manageable(nothingDown);
+  const connected = primary.connected;
+  const managedNow = primary.managedNow;
   const routerByIp = new Map<string, string>();
   for (const router of topology.routers.values()) {
     routerByIp.set(router.routerId, router.routerId);
     if (router.mgmtIp) routerByIp.set(router.mgmtIp, router.routerId);
+  }
+  /** Routers (by router ID or address) the window saw only some of the time. */
+  const windowed = views.length > 1;
+  const seenSometimes = new Set<string>();
+  for (const view of views.slice(1)) {
+    for (const r of view.topology.routers.values()) {
+      if (routerByIp.has(r.routerId)) continue;
+      seenSometimes.add(r.routerId);
+      if (r.mgmtIp) seenSometimes.add(r.mgmtIp);
+    }
   }
   // What a router's reboot powers down with it (PoE): the radios the survey saw bridged behind
   // it, and the node's other radios. Not for 10.70.x routers placed at a node (VMs, VPN servers).
@@ -414,15 +515,6 @@ export function planUpgrade(
         : [];
     return [routerKey(routerId), ...(poweredBy.get(routerId) ?? []), ...radios];
   };
-  const nnsOf = (routers: Iterable<string>) => {
-    const nns = new Set<number>();
-    for (const id of routers) {
-      const nn = topology.routers.get(id)?.nn;
-      if (nn != null) nns.add(nn);
-    }
-    return nns;
-  };
-  const connectedNns = nnsOf(connected);
   const withStations = (nns: Set<number>) => {
     for (let changed = true; changed; ) {
       changed = false;
@@ -442,28 +534,25 @@ export function planUpgrade(
   };
 
   /**
-   * While `outage` is down: the routers that lose their way out or that the runner
-   * can't reach (the down routers included), the NNs that lose their way out
-   * (members' outage), and how many routers only the runner loses.
+   * While `outage` is down, at any moment of the window: the routers that lose their way out
+   * or that the runner can't reach (the down routers included), the NNs that lose their way
+   * out (members' outage), and how many routers only the runner loses (at some moment, while
+   * they still had their way out).
    */
   const outageOf = (outage: RebootOutage, worstCase = false) => {
-    const still = (worstCase ? toExitWorst : toExit)(outage);
-    const routers = new Set<string>(outage.routers);
-    for (const id of connected) if (!still.has(id)) routers.add(id);
-    let mgmtOnly = 0;
-    const managedStill = managedNow ? manageable(outage, worstCase) : null;
-    if (managedNow && managedStill) {
-      for (const id of managedNow) {
-        if (!managedStill.has(id) && !routers.has(id)) {
-          routers.add(id);
-          mgmtOnly += 1;
-        }
-      }
-    }
-    const stillNns = nnsOf(still);
+    const routers = new Set<string>();
+    const mgmtLost = new Set<string>();
     const nns = new Set<number>();
-    for (const nn of connectedNns) if (!stillNns.has(nn)) nns.add(nn);
-    return { routers, nns, mgmtOnly };
+    for (const view of views) {
+      const lost = view.lose(outage, worstCase);
+      for (const id of lost.cutOff) routers.add(id);
+      for (const id of lost.mgmtLost) mgmtLost.add(id);
+      for (const nn of lost.nns) nns.add(nn);
+    }
+    // Judged per moment: a router the runner loses while it's still on the internet counts,
+    // even if it's cut off altogether at some other moment.
+    for (const id of mgmtLost) routers.add(id);
+    return { routers, nns, mgmtOnly: mgmtLost.size };
   };
 
   // ── Classify every device ──────────────────────────────────────────────
@@ -558,14 +647,20 @@ export function planUpgrade(
       item.phase = "manual";
       item.reason =
         device.kind === "router"
-          ? "router not in the OSPF LSDB"
+          ? seenSometimes.has(device.host)
+            ? "router not in the OSPF LSDB throughout the planning window (it came and went)"
+            : "router not in the OSPF LSDB"
           : `can't place the router it was seen from (${device.via ?? "none"})`;
     } else if (!connected.has(anchor)) {
       item.phase = "manual";
-      item.reason = "no route to an exit right now";
+      item.reason = windowed
+        ? "no route to an exit that held up throughout the planning window"
+        : "no route to an exit right now";
     } else if (managedNow && !managedNow.has(anchor)) {
       item.phase = "manual";
-      item.reason = "no route from the management host right now";
+      item.reason = windowed
+        ? "no route from the management host that held up throughout the planning window"
+        : "no route from the management host right now";
     } else if (device.nn !== null && (exitNns.has(device.nn) || coreNns.has(device.nn))) {
       item.phase = "attended";
       item.reason = `core node (${exitNns.has(device.nn) ? "exit" : "Supernode/POP"}): always attended${item.outageInstalls ? `; ${item.outageInstalls} installs cut off while it reboots` : ""}`;
@@ -911,6 +1006,15 @@ function sortForReport(devices: PlannedDevice[]): PlannedDevice[] {
   );
 }
 
+/** One line on the LSDB window a plan was made on. */
+export function describeWindow(w: PlanLsdbWindow | undefined): string {
+  if (!w) return "a single LSDB snapshot (a plan from before LSDB windows)";
+  if (w.snapshots <= 1) {
+    return "a single LSDB snapshot: links that come and go weren't seen (--lsdb-window 0, or one --lsdb file)";
+  }
+  return `${w.snapshots} LSDB snapshots over ${w.minutes} min (${w.from} to ${w.to}), ${w.topologies} different topologies; ${w.changedLinks} links, ${w.changedRouters} routers and ${w.changedExits} exits came and went. Planned on what held up throughout, and each outage is the worst seen${w.saved ? `. Snapshots: ${w.saved}` : ""}`;
+}
+
 export function toMarkdown(plan: UpgradePlan): string {
   const byHost = new Map(plan.devices.map((d) => [d.host, d]));
   const label = (d: PlannedDevice) =>
@@ -922,6 +1026,7 @@ export function toMarkdown(plan: UpgradePlan): string {
     "",
     `- Inventory: ${plan.inventory}`,
     `- LSDB: ${plan.lsdbUpdated}; installs: ${plan.installsSource}`,
+    `- OSPF: ${describeWindow(plan.lsdbWindow)}`,
     `- Layer 2: ${plan.linkModel?.note ?? "(not recorded)"}. Installs at risk show the worst case as "(up to N)"; attended, order and waves use it`,
     `- Runner at NN ${plan.options.mgmtNns.join(", ") || "(none: --mgmt-nn none, so devices on the runner's path aren't flagged)"}`,
     `- Named NNs from: ${plan.options.plannerConfig ?? "(not recorded)"}`,
@@ -933,6 +1038,20 @@ export function toMarkdown(plan: UpgradePlan): string {
     ...Object.entries(plan.counts).map(([phase, count]) => `| ${phase} | ${count} |`),
     "",
   ];
+
+  const flapping = plan.lsdbWindow?.topLinks ?? [];
+  if (flapping.length) {
+    lines.push(
+      `## Links that came and went (${plan.lsdbWindow?.changedLinks}${plan.lsdbWindow && plan.lsdbWindow.changedLinks > flapping.length ? `, top ${flapping.length}` : ""})`,
+      "",
+      "None of these counts as a backup path. Up is the share of snapshots it was up in.",
+      "",
+      "| Link | Changes | Up |",
+      "|---|---:|---:|",
+      ...flapping.map((l) => `| ${l.link} | ${l.changes} | ${Math.round(l.upShare * 100)}% |`),
+      "",
+    );
+  }
 
   const canaries = plan.devices.filter((d) => d.phase === "canary");
   if (canaries.length) {
@@ -1033,7 +1152,13 @@ const HELP = `Usage: pnpm plan:fleet-upgrade [options]
 Read-only: plans which devices to upgrade and in what order. Connects to no device.
 
   --inventory FILE          fleet survey inventory.json (default: newest in data)
-  --lsdb FILE               saved LSDB JSON instead of fetching it live
+  --lsdb-window MIN         watch the OSPF LSDB this long before planning (default ${DEFAULT_LSDB_WINDOW_MIN}):
+                            only links up throughout count as backup paths, and each device's
+                            outage is the worst seen. 0: one snapshot (not for a real round)
+  --lsdb-interval SEC       seconds between LSDB polls in the window (default ${DEFAULT_LSDB_INTERVAL_SEC})
+  --lsdb PATH               plan on saved snapshots instead of watching: a plan's
+                            upgrade-plan-<stamp>-lsdb folder, an LSDB-churn folder, or LSDB JSON
+                            files (repeat --lsdb for several)
   --ospf-api-prefix URL     OSPF API base (default OSPF_API_PREFIX, else the public LSDB API)
   --no-meshdb               don't fetch installs (every node then counts as 1 install)
   --no-uisp                 don't use UISP (routerless nodes under their AP's node, and its
@@ -1065,7 +1190,9 @@ async function main(): Promise<void> {
   const { values: args } = parseArgs({
     options: {
       inventory: { type: "string" },
-      lsdb: { type: "string" },
+      lsdb: { type: "string", multiple: true },
+      "lsdb-window": { type: "string" },
+      "lsdb-interval": { type: "string" },
       "ospf-api-prefix": { type: "string" },
       "no-meshdb": { type: "boolean", default: false },
       "no-uisp": { type: "boolean", default: false },
@@ -1147,20 +1274,94 @@ async function main(): Promise<void> {
   console.log(`Inventory: ${inventoryPath} (${devices.length} devices)`);
   warnIfStale("the survey", inventoryPath, "re-run pnpm survey:fleet");
 
-  let lsdb: Lsdb;
-  if (args.lsdb) {
-    lsdb = JSON.parse(readFileSync(args.lsdb, "utf8")) as Lsdb;
-  } else {
-    const prefix = `${(args["ospf-api-prefix"] ?? process.env.OSPF_API_PREFIX ?? DEFAULT_OSPF_API_PREFIX).replace(/\/+$/, "")}/`;
+  // ── OSPF: a window of LSDB snapshots (lib/lsdb-window.ts) ──────────────
+  const windowMinutes = int(args["lsdb-window"], DEFAULT_LSDB_WINDOW_MIN);
+  const intervalSec = Math.max(5, int(args["lsdb-interval"], DEFAULT_LSDB_INTERVAL_SEC));
+  const prefix = `${(args["ospf-api-prefix"] ?? process.env.OSPF_API_PREFIX ?? DEFAULT_OSPF_API_PREFIX).replace(/\/+$/, "")}/`;
+  const windowWarnings: string[] = [];
+  let snapshots: LsdbSnapshot[];
+  let dropped: string[] = [];
+  let collected = false;
+  /** How long the LSDB was watched (ms since the epoch); from the snapshots when loaded. */
+  let watched: { from: number; to: number } | null = null;
+  if (args.lsdb?.length) {
+    const check = checkWindow(
+      { snapshots: loadSnapshots(args.lsdb), polls: 0, failures: [], updated: [] },
+      0,
+    );
+    if (check.errors.length) throw new Error(`--lsdb: ${check.errors.join("; ")}`);
+    snapshots = check.snapshots;
+    dropped = check.dropped;
+    console.log(`OSPF LSDB: ${snapshots.length} snapshot(s) from ${args.lsdb.join(", ")}`);
+    const newest = snapshots.at(-1) as LsdbSnapshot;
+    if (Date.now() - newest.at > 24 * 3600_000) {
+      windowWarnings.push(
+        `the newest LSDB snapshot is from ${new Date(newest.at).toISOString()}: links may have changed since`,
+      );
+    }
+  } else if (windowMinutes === 0) {
     const live = await fetchLiveLsdb({ apiPrefix: prefix });
-    lsdb = live.lsdb;
-    console.log(`OSPF LSDB from ${live.source}`);
+    snapshots = [{ at: Date.now(), source: live.source, lsdb: live.lsdb }];
+    console.log(`OSPF LSDB from ${live.source} (one snapshot: --lsdb-window 0)`);
+  } else {
+    console.log(
+      `Watching the OSPF LSDB for ${windowMinutes} min (every ${intervalSec} s), to see which links hold up (--lsdb-window sets how long)...`,
+    );
+    let lastReport = Date.now();
+    const window = await collectLsdbWindow({
+      minutes: windowMinutes,
+      intervalSec,
+      fetch: async (signal) => {
+        const live = await fetchLiveLsdb({ apiPrefix: prefix, signal });
+        return { lsdb: live.lsdb, source: live.source };
+      },
+      onPoll: (p) => {
+        if (Date.now() - lastReport < 60_000 && p.leftMs > 0) return;
+        lastReport = Date.now();
+        console.log(
+          `  ${p.polls} polls, ${p.snapshots} different LSDBs${p.failures ? `, ${p.failures} failed` : ""}; ${Math.ceil(p.leftMs / 60_000)} min left`,
+        );
+      },
+    });
+    const check = checkWindow(window, windowMinutes);
+    if (check.errors.length) {
+      throw new Error(
+        `Can't plan on this LSDB window:\n  ${check.errors.join("\n  ")}\nTry again later, or plan from saved snapshots with --lsdb.`,
+      );
+    }
+    snapshots = check.snapshots;
+    dropped = check.dropped;
+    windowWarnings.push(...check.warnings);
+    collected = true;
+    watched = { from: window.from, to: window.to };
   }
+  for (const d of dropped) windowWarnings.push(`LSDB snapshot left out: ${d}`);
+  if (snapshots.length === 1) {
+    windowWarnings.push(
+      "planned on a single LSDB snapshot: links that come and go weren't seen, so a backup path that happened to be up counts as one",
+    );
+  }
+  // Plan on what held up throughout; every other moment's topology is checked too.
+  const lsdb =
+    snapshots.length > 1
+      ? stableLsdb(snapshots.map((s) => s.lsdb))
+      : (snapshots[0] as LsdbSnapshot).lsdb;
   const topology = buildTopology(lsdb);
   // 10.70.x routers (POP edge routers, VPN servers, supernode VMs) count at their node.
   const placed = attributeUnnumberedRouters(topology);
+  const moments: { lsdb: Lsdb; topology: OspfTopology }[] = [];
+  const seenTopologies = new Set([topologyFacts(lsdb).hash]);
+  for (const s of snapshots) {
+    const hash = topologyFacts(s.lsdb).hash;
+    if (seenTopologies.has(hash)) continue;
+    seenTopologies.add(hash);
+    const t = buildTopology(s.lsdb);
+    attributeUnnumberedRouters(t);
+    moments.push({ lsdb: s.lsdb, topology: t });
+  }
+  const summary = summarizeWindow(snapshots);
   console.log(
-    `LSDB: ${topology.routers.size} routers (${placed.length} without a 10.69 address placed at a node)`,
+    `LSDB: ${topology.routers.size} routers${snapshots.length > 1 ? " up throughout" : ""} (${placed.length} without a 10.69 address placed at a node)${snapshots.length > 1 ? `; ${snapshots.length} snapshots, ${moments.length} other topologies; ${summary.changedLinks} links, ${summary.changedRouters} routers and ${summary.changedExits} exits came and went` : ""}`,
   );
 
   const activeByNn = new Map<number, number>();
@@ -1248,14 +1449,15 @@ async function main(): Promise<void> {
   } else {
     const exportsDir = path.resolve(args["fleet-exports"] ?? DEFAULT_FLEET_DATA);
     const fleet = loadFleetConfigs(exportsDir);
-    const model = buildLinkModel({
-      topology,
-      lsdb,
+    const evidence = {
       fleet,
       uispDevices: uispEvidence.devices,
       nnByUispId: uispEvidence.nnByUispId,
       uispLinks: uispEvidence.links,
-    });
+    };
+    const model = buildLinkModel({ topology, lsdb, ...evidence });
+    // The same evidence marked on every other moment's topology.
+    for (const m of moments) buildLinkModel({ topology: m.topology, lsdb: m.lsdb, ...evidence });
     const s = model.summary;
     const fleetNote = fleet
       ? `${fleet.devices.length} RouterOS exports (${model.routerByHost.size} of ${topology.routers.size} OSPF routers) from ${fleet.oldestStamp} to ${fleet.newestStamp} under ${exportsDir}`
@@ -1283,23 +1485,62 @@ async function main(): Promise<void> {
   const core = planUpgrade({
     devices,
     topology,
+    alsoTopologies: moments.map((m) => m.topology),
     activeByNn,
     stationParents,
     nodeRadios,
     options,
   });
+  core.warnings.unshift(...windowWarnings);
   const now = new Date();
+  const outDir = path.resolve(args["output-dir"] ?? path.dirname(inventoryPath));
+  const base = path.join(outDir, `upgrade-plan-${formatStamp(now)}`);
+  // The snapshots go next to the plan (not a plan file: the runner only looks for
+  // upgrade-plan-*.json), so it can be made again with --lsdb.
+  const saved = collected ? `${base}-lsdb` : null;
+  if (saved) saveWindow(saved, snapshots);
+  // Router ID → "NN 123", for the links in the report.
+  const nnLabel = new Map<string, string>();
+  for (const t of [topology, ...moments.map((m) => m.topology)]) {
+    for (const r of t.routers.values())
+      if (r.nn !== null && !nnLabel.has(r.routerId)) nnLabel.set(r.routerId, `NN ${r.nn}`);
+  }
+  const named = (id: string) => (nnLabel.has(id) ? `${nnLabel.get(id)} (${id})` : id);
+  const lastUpdated = (snapshots.at(-1) as LsdbSnapshot).lsdb.updated;
+  const span = watched ?? {
+    from: (snapshots[0] as LsdbSnapshot).at,
+    to: (snapshots.at(-1) as LsdbSnapshot).at,
+  };
   const plan: UpgradePlan = {
     generatedAt: now.toISOString(),
     inventory: inventoryPath,
-    lsdbUpdated: lsdb.updated ? new Date(lsdb.updated * 1000).toISOString() : "unknown",
+    lsdbUpdated: lastUpdated ? new Date(lastUpdated * 1000).toISOString() : "unknown",
+    lsdbWindow: {
+      minutes: Math.round((span.to - span.from) / 60_000),
+      from: new Date(span.from).toISOString(),
+      to: new Date(span.to).toISOString(),
+      snapshots: summary.snapshots,
+      topologies: summary.topologies,
+      sources: summary.sources,
+      changedLinks: summary.changedLinks,
+      changedRouters: summary.changedRouters,
+      changedExits: summary.changedExits,
+      topLinks: summary.topLinks.map((l) => {
+        const [kind, a, b] = l.key.split(" ") as [string, string, string];
+        return {
+          link: kind === "p2p" ? `${named(a)} ↔ ${named(b)}` : `${named(b)} on ${a}`,
+          changes: l.changes,
+          upShare: Math.round(l.upShare * 100) / 100,
+        };
+      }),
+      dropped,
+      saved,
+    },
     installsSource,
     linkModel,
     ...core,
   };
 
-  const outDir = path.resolve(args["output-dir"] ?? path.dirname(inventoryPath));
-  const base = path.join(outDir, `upgrade-plan-${formatStamp(now)}`);
   writeFileAtomic(`${base}.csv`, toCsv(plan.devices));
   writeFileAtomic(`${base}.md`, toMarkdown(plan));
   writeFileAtomic(`${base}.json`, `${JSON.stringify(plan, null, 2)}\n`);
