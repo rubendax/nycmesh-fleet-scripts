@@ -171,6 +171,50 @@ describe("parseLsaDetail", () => {
     expect(parseLsaDetail(v6Unnumbered)).toEqual(parseLsaDetail(v6));
   });
 
+  // Verbatim from RouterOS 6.49.23 (NN2481): no indexes, and the header wraps wherever it falls,
+  // so body= can share a line with options=.
+  const v6Real = ` instance=default area=backbone type=router id=10.69.0.3 originator=10.69.0.3 
+   sequence-number=0x80036491 age=627 checksum=0x9BF5 options="E" 
+   body=
+     flags=EXTERNAL
+     links (type, id, data, metric)
+         Stub 10.70.252.53 255.255.255.255 0
+         Point-To-Point 10.69.2.27 10.70.252.53 9
+         Stub 10.69.0.3 255.255.255.255 0
+         Point-To-Point 10.69.2.68 10.69.0.3 10
+         Point-To-Point 10.69.2.27 10.69.0.3 10
+         Stub 10.68.0.3 255.255.255.255 0
+
+ instance=default area=external type=as-external id=0.0.0.0 
+   originator=10.69.0.10 sequence-number=0x8000044E age=1432 checksum=0x2A5 
+   options="E" body=
+     netmask=0.0.0.0
+     forwarding-address=0.0.0.0
+     route-tag=0x0
+     metric=1
+     type1
+`;
+
+  it("reads real RouterOS 6.49.23 output", () => {
+    const records = parseLsaDetail(v6Real);
+    expect(records).toHaveLength(2);
+    expect(records[1]).toMatchObject({
+      type: "as-external",
+      originator: "10.69.0.10",
+      "sequence-number": "0x8000044E",
+      options: "E",
+    });
+    const lsdb = lsdbFromRouterOsLsas(records, 1);
+    expect(lsdb.areas["0.0.0.0"].routers["10.69.0.3"].links?.router).toEqual([
+      { id: "10.69.2.27", metric: 9 },
+      { id: "10.69.2.68", metric: 10 },
+      { id: "10.69.2.27", metric: 10 },
+    ]);
+    expect(lsdb.areas["0.0.0.0"].routers["10.69.0.10"].links?.external).toEqual([
+      { id: "0.0.0.0/0", metric: 1 },
+    ]);
+  });
+
   it("gives the same LSDB from RouterOS 6 and 7 output", () => {
     for (const raw of [v6, v6Unnumbered, v7]) {
       const lsdb = lsdbFromRouterOsLsas(parseLsaDetail(raw), 1);

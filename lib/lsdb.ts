@@ -172,8 +172,9 @@ export async function readRouterLsas(
  * (wrapped onto several lines without a terminal); `body=` comes last and runs
  * to the next record, one item per line.
  *
- * Not yet checked against real output: lsdbFromRouterOsLsas's MIN_ROUTERS
- * check catches a misparse, and the API is tried first by default.
+ * Checked against RouterOS 6.49.23 (NN2481, Dec 2026: 2233 LSAs, matching the API's LSDB to
+ * within a few links). Not yet against RouterOS 7. lsdbFromRouterOsLsas's MIN_ROUTERS check
+ * catches a misparse, and the API is tried first by default.
  */
 export function parseLsaDetail(raw: string): Record<string, string>[] {
   const blocks: string[][] = [];
