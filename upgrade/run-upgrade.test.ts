@@ -213,6 +213,38 @@ describe("parsing", () => {
       registrations: [base.registrations?.[0] as WirelessPeer],
     };
     expect(missingFromBaseline(base, after, 0.8, 3600)).toEqual([]);
+    // Its one mesh peer never comes back: 80% of one, rounded up, is that one.
+    expect(missingFromBaseline(base, { ...after, registrations: [] }, 0.8, 3600)).toEqual([
+      "stable wireless peers back 0, want 1 of 1 (missing B8:69:F4:FB:79:8D)",
+    ]);
+  });
+
+  it("rounds the wireless ratio up, so a small baseline needs every peer", () => {
+    const peer = (mac: string) => ({
+      mac,
+      interface: "wlan1",
+      uptimeSec: 9 * 3600,
+      wds: false,
+      meshRadio: true,
+    });
+    const snap = (macs: string[]): Snapshot => ({
+      identity: "x",
+      version: "7.16.2 (stable)",
+      arch: "mipsbe",
+      uptimeSec: 1,
+      ospf: [],
+      running: [],
+      registrations: macs.map(peer),
+    });
+    const two = snap(["P1", "P2"]);
+    expect(missingFromBaseline(two, snap(["P1"]), 0.8, 3600)).toEqual([
+      "stable wireless peers back 1, want 2 of 2 (missing P2)",
+    ]);
+    // A ratio of 0.5 still lets one of two go.
+    expect(missingFromBaseline(two, snap(["P1"]), 0.5, 3600)).toEqual([]);
+    // Float error doesn't ask for one more: 10 × 0.3 is 3.0000000000000004.
+    const ten = snap(["P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9"]);
+    expect(missingFromBaseline(ten, snap(["P0", "P1", "P2"]), 0.3, 3600)).toEqual([]);
   });
 
   it("tests internet from the node's router for bridged devices only", () => {

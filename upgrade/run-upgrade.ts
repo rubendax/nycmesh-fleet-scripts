@@ -348,7 +348,9 @@ export function missingFromBaseline(
   const running = baseline.running.filter((name) => !now.running.includes(name));
   if (running.length) missing.push(`interfaces not running: ${running.join(", ")}`);
   if (want.peers.length) {
-    const needed = Math.floor(want.peers.length * wirelessRatio);
+    // At least the ratio, rounded up: with one stable peer, that peer must come back. The
+    // epsilon keeps float error (10 × 0.3 = 3.0000000000000004) from asking for one more.
+    const needed = Math.ceil(want.peers.length * wirelessRatio - 1e-9);
     const back = want.peers.filter((mac) => now.registrations?.some((r) => r.mac === mac));
     if (back.length < needed) {
       const gone = want.peers.filter((mac) => !back.includes(mac));
@@ -2173,7 +2175,8 @@ Options:
                             work again, from the device and (bridged devices) the node's router
                             (default 180)
   --poll N                  seconds between checks (default 15)
-  --wireless-ratio R        share of the stable wireless peers (not WDS) that must return (default 0.8)
+  --wireless-ratio R        share of the stable wireless peers (not WDS) that must return, rounded
+                            up: with fewer than 5, all of them (default 0.8)
   --max-preflight-failed R  stop if more than this share of a wave can't be reached in preflight
                             (default 0.2); devices that answer but aren't ready are left out
                             without counting
@@ -2310,6 +2313,10 @@ async function main(): Promise<void> {
     if (!Number.isFinite(n) || n < 0) throw new Error(`Not a number: ${value}`);
     return n;
   };
+  const wirelessRatio = float(args["wireless-ratio"]);
+  if (wirelessRatio > 1) {
+    throw new Error(`--wireless-ratio must be at most 1, not ${wirelessRatio}`);
+  }
   const channel = args.channel as Channel;
   if (!CHANNELS.includes(channel)) {
     throw new Error(`--channel must be one of ${CHANNELS.join(", ")}, not ${args.channel}`);
@@ -2326,7 +2333,7 @@ async function main(): Promise<void> {
     internetTimeoutSec: float(args["internet-timeout"]),
     pollSec: float(args.poll),
     connectTimeoutSec: 20,
-    wirelessRatio: float(args["wireless-ratio"]),
+    wirelessRatio,
     stableSec: float(args["stable-min"]) * 60,
     knownMoves: loadKnownMoves(DEFAULT_FLEET_DATA),
     ramHeadroom: float(args["ram-headroom-mib"]) * 1024 * 1024,

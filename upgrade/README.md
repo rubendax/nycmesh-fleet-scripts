@@ -164,8 +164,8 @@ Each device must pass all of these, or the run stops after this wave:
 - **Back on the release.** The device came back on the downloaded release, with its uptime restarted, within
   15 minutes.
 - **Stable baseline.** Everything that was up for at least 60 minutes before the reboot comes back: OSPF
-  neighbours in Full, the same wired interfaces running, and 80% of mesh wireless peers. Members' phones and
-  AP interfaces are ignored.
+  neighbours in Full, the same wired interfaces running, and at least 80% of mesh wireless peers, rounded up
+  (with fewer than five, all of them). Members' phones and AP interfaces are ignored.
 - **Internet.** Every internet path that worked before works again within 180 s. That means from the device
   itself and, for a bridged radio, from the node's router.
 - **Packages.** Every package that was enabled before (wireless, gps, and so on) is enabled again.
@@ -302,7 +302,7 @@ give at least one filter, and when you give several, a device has to match all o
 | `--settle-timeout N` | 600 | Seconds for OSPF, interfaces and wireless to return |
 | `--stable-min N` | 60 | Only what was up this many minutes before the reboot must return |
 | `--internet-timeout N` | 180 | Seconds for internet to work again |
-| `--wireless-ratio R` | 0.8 | Share of stable mesh wireless peers that must return |
+| `--wireless-ratio R` | 0.8 | Share of stable mesh wireless peers that must return, rounded up |
 | `--max-preflight-failed R` | 0.2 | Stop if more than this share of a wave is unreachable, or of its downloads fail |
 | `--poll N` | 15 | Seconds between checks |
 | `--workers N` | 16 | Devices checked at once |
