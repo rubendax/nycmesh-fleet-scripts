@@ -167,7 +167,8 @@ export async function readRouterLsas(
 /**
  * `/routing ospf lsa print detail` (RouterOS 6) or `/routing/ospf/lsa/print
  * detail` (7) → the records the RouterOS API gives, which lsdbFromRouterOsLsas
- * reads. Each record starts with its index; the header is `key=value` pairs
+ * reads. Each record starts with its index (RouterOS 7), or with `instance=` (RouterOS 6, no
+ * indexes); the header is `key=value` pairs
  * (wrapped onto several lines without a terminal); `body=` comes last and runs
  * to the next record, one item per line.
  *
@@ -178,7 +179,13 @@ export function parseLsaDetail(raw: string): Record<string, string>[] {
   const blocks: string[][] = [];
   for (const line of raw.replace(/\r\n?/g, "\n").split("\n")) {
     if (/^\s*Flags:/.test(line) || /^\s*Columns:/.test(line)) continue;
-    if (/^\s{0,3}\d+\s+(?:[A-Z]\s+)*[\w-]+=/.test(line)) blocks.push([line]);
+    // A record starts with its index (RouterOS 7), or straight with instance= (RouterOS 6,
+    // whose LSA list has no indexes: seen on 6.49.23).
+    if (
+      /^\s{0,3}\d+\s+(?:[A-Z]\s+)*[\w-]+=/.test(line) ||
+      /^\s{0,3}(?:[A-Z]\s+)*instance=/.test(line)
+    )
+      blocks.push([line]);
     else if (blocks.length > 0 && line.trim()) blocks[blocks.length - 1].push(line);
   }
 

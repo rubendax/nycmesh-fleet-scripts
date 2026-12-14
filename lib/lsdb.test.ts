@@ -163,8 +163,16 @@ describe("parseLsaDetail", () => {
     expect(records[0].body).toContain("Point-To-Point 10.69.19.34 10.70.253.38 1");
   });
 
+  // RouterOS 6.49.23 prints LSAs without indexes: each record starts with instance=.
+  const v6Unnumbered = v6.replace(/^ \d+ instance=/gm, " instance=");
+
+  it("reads RouterOS 6 records without indexes", () => {
+    expect(v6Unnumbered).not.toMatch(/^ \d+ instance=/m);
+    expect(parseLsaDetail(v6Unnumbered)).toEqual(parseLsaDetail(v6));
+  });
+
   it("gives the same LSDB from RouterOS 6 and 7 output", () => {
-    for (const raw of [v6, v7]) {
+    for (const raw of [v6, v6Unnumbered, v7]) {
       const lsdb = lsdbFromRouterOsLsas(parseLsaDetail(raw), 1);
       expect(lsdb.areas["0.0.0.0"].routers["10.69.0.10"].links).toEqual({
         router: [{ id: "10.69.19.34", metric: 1 }],
