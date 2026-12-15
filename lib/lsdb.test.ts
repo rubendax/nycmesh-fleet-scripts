@@ -235,15 +235,19 @@ describe("parseLsaDetail", () => {
 });
 
 describe("readRouterLsas", () => {
-  const fakeSession = (version: string, sent: ReadOnlyCommand[]) => async () =>
-    ({
-      run: async (command: ReadOnlyCommand) => {
-        sent.push(command);
-        if (command === "resource") return `uptime: 1d\nversion: ${version}\n`;
-        return " 0 type=router area=backbone originator=10.69.0.1 id=10.69.0.1 age=1\n   body=\n     type=stub id=10.69.0.1 data=255.255.255.255 metric=0\n";
-      },
-      close: () => {},
-    }) satisfies ReadOnlySession;
+  const fakeSession =
+    (version: string, sent: ReadOnlyCommand[], hostKeys: unknown[] = []) =>
+    async (_host: string, _login: unknown, _timeout: number, hostKey?: unknown) => {
+      hostKeys.push(hostKey);
+      return {
+        run: async (command: ReadOnlyCommand) => {
+          sent.push(command);
+          if (command === "resource") return `uptime: 1d\nversion: ${version}\n`;
+          return " 0 type=router area=backbone originator=10.69.0.1 id=10.69.0.1 age=1\n   body=\n     type=stub id=10.69.0.1 data=255.255.255.255 metric=0\n";
+        },
+        close: () => {},
+      } satisfies ReadOnlySession;
+    };
 
   it("picks the print command by RouterOS version", async () => {
     const login = { username: "u", password: "p" };
@@ -252,8 +256,15 @@ describe("readRouterLsas", () => {
       ["7.23.8 (long-term)", "ospfLsaV7"],
     ] as const) {
       const sent: ReadOnlyCommand[] = [];
-      const records = await readRouterLsas("10.69.0.1", login, fakeSession(version, sent));
+      const hostKeys: unknown[] = [];
+      const records = await readRouterLsas(
+        "10.69.0.1",
+        login,
+        fakeSession(version, sent, hostKeys),
+      );
       expect(sent).toEqual(["resource", command]);
+      // Only to a router whose host key the survey recorded (lsdb-host-keys.test.ts).
+      expect(hostKeys).toEqual([{ policy: "require" }]);
       expect(records[0].originator).toBe("10.69.0.1");
     }
   });

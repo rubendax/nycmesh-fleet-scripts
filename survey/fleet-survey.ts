@@ -179,7 +179,10 @@ async function surveyDevice(
         throw new Error(`not RouterOS (SSH banner "${banner}"): not logged in`);
       }
     }
-    session = await openReadOnlySession(target.host, login, CONNECT_TIMEOUT_SEC);
+    // The survey is the one tool that records keys: the first time it reaches a device.
+    session = await openReadOnlySession(target.host, login, CONNECT_TIMEOUT_SEC, {
+      policy: "learn",
+    });
     const s = session;
 
     record.identity = parseKeyValuePrint(await s.run("identity", PRINT_TIMEOUT_SEC)).name;

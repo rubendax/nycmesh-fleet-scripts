@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   checkEnvFile,
   checkKnownHosts,
+  checkLsdbRouterKeys,
   checkMesh,
   checkMgmtNn,
   checkMgmtNnInLsdb,
@@ -138,5 +139,18 @@ describe("known-hosts check", () => {
     const check = checkKnownHosts(file);
     expect(check.level).toBe("fail");
     expect(check.detail).toMatch(/can't be read/);
+  });
+});
+
+describe("checkLsdbRouterKeys", () => {
+  it("is fine without a fallback, or with recorded keys", () => {
+    expect(checkLsdbRouterKeys([], () => false)).toMatchObject({ level: "ok" });
+    expect(checkLsdbRouterKeys(["10.69.24.81"], () => true)).toMatchObject({ level: "ok" });
+  });
+
+  it("warns about a fallback router the survey hasn't reached", () => {
+    const check = checkLsdbRouterKeys(["10.69.24.81", "10.69.0.9"], (h) => h === "10.69.24.81");
+    expect(check.level).toBe("warn");
+    expect(check.detail).toMatch(/no recorded host key for 10\.69\.0\.9 \(OSPF_LSDB_ROUTERS\)/);
   });
 });

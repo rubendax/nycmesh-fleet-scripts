@@ -8,7 +8,10 @@
  *    the same LSDB. For when the API is down (it served an empty LSDB for most
  *    of 2026-11-13). Set it per person, in .env, to a router near where you
  *    join the mesh (RouterOS 6 or 7), never a supernode's. Unset: no router
- *    fallback.
+ *    fallback. Like every tool but the survey, it only logs in to a router whose
+ *    SSH host key the survey recorded (data/known-hosts.json): a router it hasn't
+ *    reached is refused before any credentials are sent. The survey reaches every
+ *    router in the LSDB, so survey once while the API works.
  *
  * LSDB_SOURCES=api,router (the default) sets the order; "router" alone skips
  * the API. A source with fewer than MIN_ROUTERS routers is treated as broken
@@ -141,13 +144,18 @@ function loginFromEnv(): SshLogin {
   return { username, password };
 }
 
-/** One router's LSAs over SSH: its version first, then the matching `print detail`. */
+/**
+ * One router's LSAs over SSH: its version first, then the matching `print detail`. Only to a
+ * router with a recorded host key (the survey's); anything else is refused before login.
+ */
 export async function readRouterLsas(
   host: string,
   login: SshLogin,
   open: typeof openReadOnlySession = openReadOnlySession,
 ): Promise<Record<string, string>[]> {
-  const session: ReadOnlySession = await open(host, login, CONNECT_TIMEOUT_SECONDS);
+  const session: ReadOnlySession = await open(host, login, CONNECT_TIMEOUT_SECONDS, {
+    policy: "require",
+  });
   try {
     const version = parseKeyValuePrint(await session.run("resource", 30)).version ?? "";
     const v7 = Number.parseInt(version, 10) >= 7;

@@ -109,10 +109,11 @@ export function openReadOnlySession(
   login: SshLogin,
   connectTimeoutSec: number,
   /**
-   * Default "learn": the survey records the key of a device it reaches for the
-   * first time (known-hosts.ts). A changed key is refused either way.
+   * Default: require the key the survey recorded for `host`, so credentials only go to
+   * devices it has reached. Only the survey passes { policy: "learn" }, to record the key of
+   * a device it reaches for the first time (known-hosts.ts). A changed key is refused either way.
    */
-  hostKey: HostKeyCheck = { policy: "learn" },
+  hostKey: HostKeyCheck = { policy: "require" },
   /** Tests only. */
   port = 22,
 ): Promise<ReadOnlySession> {

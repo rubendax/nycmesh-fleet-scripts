@@ -15,9 +15,9 @@ import { parseArgs } from "node:util";
 import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
 import { STALE_DAYS, dataAgeDays, dataDate, formatDataDay } from "../lib/freshness.ts";
 import { newestInventoryFile } from "../lib/inventory.ts";
-import { fetchLiveLsdb } from "../lib/lsdb.ts";
+import { fetchLiveLsdb, lsdbRouters } from "../lib/lsdb.ts";
 import { buildTopology } from "../lib/ospf.ts";
-import { knownHostsFile } from "../lib/routeros/known-hosts.ts";
+import { KnownHosts, knownHostsFile } from "../lib/routeros/known-hosts.ts";
 
 export type Level = "ok" | "warn" | "fail";
 
@@ -40,6 +40,7 @@ Checks this machine can run the fleet tools:
   - this machine looks like it's on the mesh (a 10.68/10.69 address)
   - the OSPF LSDB answers, and your FLEET_MGMT_NN is a router in it
   - there is a recent full survey, and the SSH host keys it recorded
+  - each OSPF_LSDB_ROUTERS router (the LSDB fallback) has a recorded host key
 
   --offline   skip the LSDB check (no network)
 
@@ -173,6 +174,29 @@ export function checkKnownHosts(file: string): Check {
   }
 }
 
+/**
+ * The LSDB's router fallback (OSPF_LSDB_ROUTERS) only logs in to routers with a recorded host
+ * key: one without is skipped, so the fallback isn't there when the API is down.
+ */
+export function checkLsdbRouterKeys(
+  routers: string[],
+  isRecorded: (host: string) => boolean,
+): Check {
+  const name = "LSDB fallback routers";
+  if (routers.length === 0) {
+    return { level: "ok", name, detail: "OSPF_LSDB_ROUTERS isn't set: the OSPF API only" };
+  }
+  const missing = routers.filter((host) => !isRecorded(host));
+  if (missing.length === 0) {
+    return { level: "ok", name, detail: `${routers.join(", ")}: host keys recorded` };
+  }
+  return {
+    level: "warn",
+    name,
+    detail: `no recorded host key for ${missing.join(", ")} (OSPF_LSDB_ROUTERS): the fallback won't log in to ${missing.length === 1 ? "it" : "them"} until a survey has reached ${missing.length === 1 ? "it" : "them"}. Run pnpm survey:fleet while the OSPF API works, and check the address is a router near you`,
+  };
+}
+
 // ── IO ────────────────────────────────────────────────────────────────────
 
 const ipv4 = () =>
@@ -256,7 +280,12 @@ async function main(): Promise<void> {
     // checkSurvey says what to do.
   }
   checks.push(checkSurvey(surveyFile));
-  checks.push(checkKnownHosts(knownHostsFile()));
+  const keys = checkKnownHosts(knownHostsFile());
+  checks.push(keys);
+  if (keys.level !== "fail") {
+    const store = new KnownHosts(knownHostsFile());
+    checks.push(checkLsdbRouterKeys(lsdbRouters(), (host) => store.get(host) !== undefined));
+  }
 
   for (const check of checks) print(check);
   const failed = checks.filter((c) => c.level === "fail").length;

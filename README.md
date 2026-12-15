@@ -41,7 +41,7 @@ MESHDB_API_TOKEN=            # read-only; skip with --no-meshdb
 # UISP_BASE_URL=  UISP_API_TOKEN=           planner only; skip with --no-uisp
 # LSDB_SOURCES=api,router                   where the OSPF LSDB comes from, in order
 # OSPF_API_PREFIX=https://api.andrew.mesh.nycmesh.net/api/v1/ospf/
-# OSPF_LSDB_ROUTERS=10.69.X.Y               fallback: a router near you, never a supernode
+# OSPF_LSDB_ROUTERS=10.69.X.Y               fallback: a router near you, never a supernode (one the survey has reached)
 # FLEET_DATA_DIR=data/                      where results go
 # FLEET_UPGRADE_VERSIONS=upgrade/versions.json
 # FLEET_UPGRADE_PLANNER=upgrade/planner.json
@@ -109,7 +109,9 @@ Every tool checks a device's SSH host key **before** sending credentials. Keys a
 `data/known-hosts.json`.
 
 - **The survey records keys** the first time it reaches a device.
-- **Every other tool requires a recorded key.**
+- **Every other tool requires a recorded key.** That includes the OSPF LSDB's router fallback
+  (`OSPF_LSDB_ROUTERS`): survey once while the OSPF API works, and `pnpm doctor` warns if a fallback router
+  has no recorded key.
   - A device with no recorded key is skipped as `unreachable`.
   - A device whose key has changed is an `error`, and nothing is sent to it. A replaced or reset device
     looks like this, but so does an impostor.
