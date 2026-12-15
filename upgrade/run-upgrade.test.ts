@@ -31,6 +31,12 @@ import {
 import { TEST_VERSIONS } from "./test-versions.ts";
 import { UPGRADE_COMMANDS } from "./upgrade-ssh.ts";
 import type { PlannedDevice } from "./wave-planner.ts";
+import type {
+  RecheckOutcome,
+  RecheckStage,
+  RecheckVerdict,
+  WaveRechecker,
+} from "./wave-recheck.ts";
 
 describe("parsing", () => {
   it("reads uptimes", () => {
@@ -2035,5 +2041,182 @@ describe("parseAnswer", () => {
     expect(parseAnswer("s")).toBe("skip");
     expect(parseAnswer("skip")).toBe("skip");
     for (const raw of ["", "n", "no", "q", "yy", "sure"]) expect(parseAnswer(raw)).toBe("stop");
+  });
+});
+
+describe("the OSPF recheck of each wave (wave-recheck.ts)", () => {
+  /** A rechecker whose verdicts come from `judge`: per host, or why the run stops. */
+  const rechecker = (
+    judge: (
+      wave: number,
+      hosts: string[],
+      stage: RecheckStage,
+    ) => { [host: string]: Partial<RecheckVerdict> | undefined } | { stop: string },
+    calls: string[] = [],
+  ): WaveRechecker => ({
+    describe: () => "test",
+    ready: async ({ wave }) => {
+      calls.push(`ready ${wave}`);
+      return null;
+    },
+    check: (wave, members, stage): RecheckOutcome => {
+      const hosts = members.map((d) => d.host);
+      calls.push(`${stage} ${wave}: ${hosts.join(",")}`);
+      const judged = judge(wave, hosts, stage);
+      if ("stop" in judged && typeof judged.stop === "string") return { stop: judged.stop };
+      const verdicts = hosts.map(
+        (host): RecheckVerdict => ({
+          host,
+          newNns: [],
+          installsNow: 1,
+          installsPlanned: 1,
+          notes: [],
+          ...((judged as { [host: string]: Partial<RecheckVerdict> | undefined })[host] ?? {}),
+        }),
+      );
+      return {
+        record: {
+          wave,
+          stage,
+          at: new Date().toISOString(),
+          lsdb: {
+            from: "2026-12-15T03:00:00.000Z",
+            to: "2026-12-15T03:15:00.000Z",
+            snapshots: 15,
+            polls: 30,
+            failures: 0,
+            saved: "/tmp/x",
+            warnings: [],
+          },
+          verdicts,
+        },
+        verdicts: new Map(verdicts.map((v) => [v.host, v])),
+      };
+    },
+  });
+  const nothingDownloaded = (f: FakeRouterOs) => {
+    f.updateDownloaded = null;
+  };
+
+  it("holds back a device that's no longer safe after preflight; the rest of the wave goes", async () => {
+    const a = await device(2, 1, nothingDownloaded);
+    const b = await device(3, 1, nothingDownloaded);
+    const calls: string[] = [];
+    const result = await runWaves(
+      [a.planned, b.planned],
+      login,
+      options({
+        recheck: rechecker(
+          (_, __, stage) =>
+            stage === "after-preflight" ? { "10.69.0.3": { hold: "would be attended" } } : {},
+          calls,
+        ),
+      }),
+    );
+    expect(result.stopReason).toBe("");
+    expect(calls).toEqual([
+      "ready 1",
+      "after-preflight 1: 10.69.0.2,10.69.0.3",
+      "before-reboot 1: 10.69.0.2",
+    ]);
+    expect(result.devices.map((d) => d.state)).toEqual(["upgraded", "held"]);
+    expect(result.devices[1]?.notes.join()).toMatch(
+      /held back \(after-preflight\): would be attended/,
+    );
+    // Held before its download: nothing downloaded, not rebooted.
+    expect([a.fake.reboots, b.fake.reboots]).toEqual([1, 0]);
+    expect(b.fake.updateDownloaded).toBeNull();
+    expect(result.lsdbRechecks).toHaveLength(2);
+  });
+
+  it("held right before the reboot: its download is cancelled", async () => {
+    const a = await device(2, 1, nothingDownloaded);
+    const result = await runWaves(
+      [a.planned],
+      login,
+      options({
+        recheck: rechecker((_, __, stage) =>
+          stage === "before-reboot" ? { "10.69.0.2": { hold: "overlaps" } } : {},
+        ),
+      }),
+    );
+    expect(result.devices[0]).toMatchObject({ state: "held", staged: false });
+    expect(a.fake.reboots).toBe(0);
+    expect(a.fake.commands).toContain("/system package update download");
+    expect(a.fake.updateDownloaded).toBeNull();
+  });
+
+  it("stops the run without a fresh LSDB, leaving nothing downloaded", async () => {
+    const a = await device(2, 1, nothingDownloaded);
+    const b = await device(3, 2);
+    const result = await runWaves(
+      [a.planned, b.planned],
+      login,
+      options({
+        recheck: rechecker((_, __, stage) =>
+          stage === "before-reboot" ? { stop: "no fresh LSDB" } : {},
+        ),
+      }),
+    );
+    expect(result).toMatchObject({ stoppedAt: 1, stopReason: "no fresh LSDB" });
+    expect([a.fake.reboots, b.fake.reboots]).toEqual([0, 0]);
+    expect(a.fake.updateDownloaded).toBeNull();
+  });
+
+  it("--attended-continuous: a device that's now a core node asks; one that only became one at the last check is held", async () => {
+    const a = await device(2, 1, () => {}, "attended");
+    const b = await device(3, 2, () => {}, "attended");
+    Object.assign(a.planned, { attendedBecause: ["outage"] });
+    Object.assign(b.planned, { attendedBecause: ["outage"] });
+    const questions: string[] = [];
+    const result = await runWaves(
+      [a.planned, b.planned],
+      login,
+      options({
+        attendedContinuous: true,
+        attendedGapSec: 0,
+        ask: async (q) => {
+          questions.push(q);
+          return "y";
+        },
+        recheck: rechecker((wave, _, stage) =>
+          wave === 1 && stage === "after-preflight"
+            ? { "10.69.0.2": { ask: "a core node now" } }
+            : wave === 2 && stage === "before-reboot"
+              ? { "10.69.0.3": { ask: "a core node now" } }
+              : {},
+        ),
+      }),
+    );
+    expect(result.stopReason).toBe("");
+    // The go-ahead for the run, then wave 1's prompt, showing why.
+    expect(questions).toHaveLength(2);
+    expect(questions[1]).toMatch(/Wave 1 [\s\S]*asks first: a core node now/);
+    expect(result.devices.map((d) => d.state)).toEqual(["upgraded", "held"]);
+    expect(result.devices[1]?.notes.join()).toMatch(/a person has to say go first/);
+    expect(b.fake.reboots).toBe(0);
+  });
+
+  it("a dry run shows what it would hold back", async () => {
+    const a = await device(2, 1);
+    const result = await runWaves(
+      [a.planned],
+      login,
+      options({
+        reboot: false,
+        recheck: rechecker(() => ({ "10.69.0.2": { hold: "would be attended" } })),
+      }),
+    );
+    expect(result.devices[0]?.state).toBe("held");
+    expect(result.lsdbRechecks).toHaveLength(1);
+  });
+
+  it("stops before preflight when the watch before the first wave is called off", async () => {
+    const a = await device(2, 1);
+    const r = rechecker(() => ({}));
+    r.ready = async () => "stopped (Ctrl-C) while watching the OSPF LSDB";
+    const result = await runWaves([a.planned], login, options({ recheck: r }));
+    expect(result.stopReason).toMatch(/while watching the OSPF LSDB/);
+    expect(a.fake.commands).toEqual([]);
   });
 });

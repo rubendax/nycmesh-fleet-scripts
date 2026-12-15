@@ -42,7 +42,8 @@ pnpm upgrade:fleet --phase canary,automatic --reboot
 
 What it does:
 
-1. Waits for the 03:00–06:00 window and upgrades the canaries.
+1. Watches the OSPF LSDB from the start (each wave is rechecked on it), waits for the 03:00–06:00 window,
+   and upgrades the canaries.
 2. Waits for them to soak (20 h, then the next window). **This is the time to call off the rest** if a
    canary looks wrong (step 8).
 3. Re-checks the canaries, then runs the automatic waves until the window closes.
@@ -118,6 +119,19 @@ which holds `results.json` (saved after every wave), `events.jsonl`, the saved c
   minute later, it cuts off 80. The window is refused if most polls failed or the LSDB never updated (a stuck
   source looks perfectly stable). Snapshots missing much of the mesh are left out. The snapshots are saved
   next to the plan (`upgrade-plan-<stamp>-lsdb/`), so the plan can be made again with `--lsdb`.
+- **Rechecked before each wave.** A plan can run hours or a day after it was made, so the runner keeps
+  watching the LSDB while it runs and judges each wave again on the last 15 minutes. It does this after
+  preflight (before any prompt or download) and again right before the reboot. A device is **held back**
+  (not rebooted, its download cancelled) if, on the fresh LSDB, the planner would now leave it out (manual),
+  a canary or automatic device would now be attended, or it no longer fits its wave (overlapping outages,
+  backups, too many installs). An attended device that is now a core node or on your path asks first, even
+  with `--attended-continuous`, and its downstream check counts the NNs it cuts off now. Held devices are
+  listed at the end, and a new plan picks them up. The run stops if the LSDB can't be fetched (no good
+  poll for 3 minutes) or the window can't be trusted. A `--reboot` run watches for 15 minutes before its
+  first wave, so start it before the window. The windows it judged on are saved in the run's `lsdb/`
+  folder; `--lsdb` on one plans on the same window. The plan's context file
+  (`upgrade-plan-<stamp>-context.json.gz`) holds the installs and layer-2 evidence it needs, so plans made
+  before the recheck need re-planning (or `--no-lsdb-recheck "why"`).
 - **Attended.** Outages over 15 installs, core nodes, devices on your path, and NNs in `planner.json` all go
   one at a time.
 - **Canaries.** Leaf devices only, covering one board class before taking a second from any class.
@@ -191,6 +205,8 @@ Each device must pass all of these, or the run stops after this wave:
 
 - **Time window.** Waves only start inside 03:00–06:00. The window is checked again after each prompt and
   after the downloads.
+- **No fresh OSPF data.** The run stops if a wave can't be rechecked on a fresh LSDB (see
+  [The plan](#the-plan)).
 - **Safe stops.** Ctrl-C and `pnpm stop:fleet-upgrade` are both safe: a wave that's already rebooting is
   finished and checked first. Press Ctrl-C a second time to quit at once, but the devices in that wave then
   go unchecked.
@@ -314,6 +330,11 @@ give at least one filter, and when you give several, a device has to match all o
 | `--poll N` | 15 | Seconds between checks |
 | `--workers N` | 16 | Devices checked at once |
 | `--output-dir DIR` | `data/upgrade-<stamp>-<mode>` | Where results go |
+| `--lsdb-window MIN` | 15 | Minutes of the OSPF LSDB to recheck each wave on. A `--reboot` run watches this long before its first wave |
+| `--lsdb-interval SEC` | 30 | Seconds between LSDB polls |
+| `--max-lsdb-age SEC` | 180 | Stop if the newest LSDB poll that worked is older than this when a wave is rechecked |
+| `--ospf-api-prefix URL` | `OSPF_API_PREFIX` | The OSPF API to poll |
+| `--no-lsdb-recheck WHY` | — | Trust the plan as made (plans from before the recheck). `WHY` is saved in `results.json` |
 
 ### `pnpm plan:fleet-upgrade`
 

@@ -1,7 +1,7 @@
 import { renameSync, writeFileSync } from "node:fs";
 
 /** Write via a temp file and rename, so readers never see a half-written file. */
-export function writeFileAtomic(filePath: string, contents: string): void {
+export function writeFileAtomic(filePath: string, contents: string | Uint8Array): void {
   const tempPath = `${filePath}.tmp`;
   writeFileSync(tempPath, contents);
   renameSync(tempPath, filePath);

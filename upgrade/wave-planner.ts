@@ -47,13 +47,15 @@
  *   pnpm plan:fleet-upgrade --help
  */
 
+import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
 import { formatStamp, writeFileAtomic } from "../lib/files.ts";
-import { loadFleetConfigs } from "../lib/fleet-configs.ts";
+import { type FleetConfigs, loadFleetConfigs } from "../lib/fleet-configs.ts";
 import { warnIfStale } from "../lib/freshness.ts";
 import { type InventoryDevice, loadInventory } from "../lib/inventory.ts";
 import {
@@ -304,6 +306,11 @@ export interface UpgradePlan {
   /** The window of snapshots it was planned on. Absent in plans from before windows. */
   lsdbWindow?: PlanLsdbWindow;
   installsSource: string;
+  /**
+   * The file beside the plan with what else it was planned on (PlanContext), for the runner to
+   * recheck each wave on a fresh LSDB window. Absent in plans from before the recheck.
+   */
+  context?: string;
   /** The layer-2 model the outages rest on; null when planned on the LSDB alone. */
   linkModel?: {
     note: string;
@@ -398,9 +405,11 @@ interface Work {
   height: number;
 }
 
-export function planUpgrade(
-  input: PlanInput,
-): Omit<UpgradePlan, "inventory" | "lsdbUpdated" | "installsSource" | "generatedAt"> {
+/**
+ * Every device's phase, reason and outage (worst over the window), before ordering, canaries
+ * and waves. With `only`, just those hosts (the rest of the inventory still counts for PoE).
+ */
+function classify(input: PlanInput, only?: ReadonlySet<string>) {
   const { topology, activeByNn, options } = input;
   const stationParents = input.stationParents ?? new Map<number, number>();
   const warnings: string[] = [];
@@ -563,6 +572,7 @@ export function planUpgrade(
   for (const device of input.devices) {
     if (seenHosts.has(device.host)) continue;
     seenHosts.add(device.host);
+    if (only && !only.has(device.host)) continue;
     const need = device.ok ? upgradeNeed(device.rosVersion, options.versions) : "unknown";
     const item: PlannedDevice = {
       host: device.host,
@@ -694,6 +704,61 @@ export function planUpgrade(
       item.attendedBecause = because;
     }
   }
+
+  return { planned, work, outageOf, warnings, note };
+}
+
+/** What the planner makes of some devices on a (fresh) LSDB window: see assessDevices. */
+export interface DeviceAssessment {
+  /** Phase and reason as a fresh plan would give them ("automatic" before canaries are picked). */
+  device: PlannedDevice;
+  /** Routers cut off, worst case over the window (its anchor included); empty if not placed. */
+  outageRouters: ReadonlySet<string>;
+  /** NNs cut off, worst case over the window. */
+  outageNns: ReadonlySet<number>;
+}
+
+/**
+ * The planner's verdict on a few devices, without ordering or waves: what the runner checks a
+ * wave against right before rebooting it (wave-recheck.ts). `jointOutage` is the routers cut
+ * off, worst case, while all the given hosts are down at once (the planner's backup check).
+ */
+export function assessDevices(
+  input: PlanInput,
+  hosts: Iterable<string>,
+): {
+  assessments: Map<string, DeviceAssessment>;
+  jointOutage: (hosts: string[]) => Set<string>;
+} {
+  const { planned, work, outageOf } = classify(input, new Set(hosts));
+  const byHost = new Map(work.map((w) => [w.device.host, w]));
+  const assessments = new Map<string, DeviceAssessment>();
+  for (const device of planned) {
+    const w = byHost.get(device.host);
+    assessments.set(device.host, {
+      device,
+      outageRouters: w?.outageRouters ?? new Set(),
+      outageNns: w?.outageNnSet ?? new Set(),
+    });
+  }
+  const jointOutage = (hosts: string[]) => {
+    const down = { routers: new Set<string>(), devices: new Set<string>() };
+    for (const host of hosts) {
+      const w = byHost.get(host);
+      if (!w) continue;
+      for (const r of w.failure.routers) down.routers.add(r);
+      for (const key of w.failure.devices) down.devices.add(key);
+    }
+    return outageOf(down, true).routers;
+  };
+  return { assessments, jointOutage };
+}
+
+export function planUpgrade(
+  input: PlanInput,
+): Omit<UpgradePlan, "inventory" | "lsdbUpdated" | "installsSource" | "generatedAt"> {
+  const { options } = input;
+  const { planned, work, outageOf, warnings, note } = classify(input);
 
   // ── Ordering: downstream before upstream ───────────────────────────────
 
@@ -948,6 +1013,93 @@ export function planUpgrade(
 }
 
 // ── Reports ───────────────────────────────────────────────────────────────
+
+// ── Planning on a window (shared with the runner's recheck) ───────────────
+
+/**
+ * The topology to plan on (the stable LSDB: what held up throughout) and every other moment's
+ * (one per distinct topology), from a window of snapshots, oldest first.
+ */
+export function windowTopologies(snapshots: LsdbSnapshot[]): {
+  lsdb: Lsdb;
+  topology: OspfTopology;
+  /** 10.70.x routers (POP edge routers, VPN servers, supernode VMs) placed at their node. */
+  placed: string[];
+  moments: { lsdb: Lsdb; topology: OspfTopology }[];
+} {
+  if (snapshots.length === 0) throw new Error("no LSDB snapshot to plan on");
+  const lsdb =
+    snapshots.length > 1
+      ? stableLsdb(snapshots.map((s) => s.lsdb))
+      : (snapshots[0] as LsdbSnapshot).lsdb;
+  const topology = buildTopology(lsdb);
+  const placed = attributeUnnumberedRouters(topology);
+  const moments: { lsdb: Lsdb; topology: OspfTopology }[] = [];
+  const seen = new Set([topologyFacts(lsdb).hash]);
+  for (const s of snapshots) {
+    const hash = topologyFacts(s.lsdb).hash;
+    if (seen.has(hash)) continue;
+    seen.add(hash);
+    const t = buildTopology(s.lsdb);
+    attributeUnnumberedRouters(t);
+    moments.push({ lsdb: s.lsdb, topology: t });
+  }
+  return { lsdb, topology, placed, moments };
+}
+
+/** Evidence for the layer-2 model (lib/link-model.ts), besides the LSDB. */
+export interface LinkEvidence {
+  fleet: FleetConfigs | null;
+  uispDevices: { id: string; name: string; status: string; apId: string | null }[];
+  nnByUispId: Map<string, { nn: number | null }>;
+  uispLinks: { fromId: string; toId: string; wireless: boolean }[];
+}
+
+/** Marks the layer-2 model on the window's topologies; returns the primary's. */
+export function markLinkModel(
+  w: ReturnType<typeof windowTopologies>,
+  evidence: LinkEvidence,
+): ReturnType<typeof buildLinkModel> {
+  const model = buildLinkModel({ topology: w.topology, lsdb: w.lsdb, ...evidence });
+  // The same evidence marked on every other moment's topology.
+  for (const m of w.moments) buildLinkModel({ topology: m.topology, lsdb: m.lsdb, ...evidence });
+  return model;
+}
+
+/**
+ * What a plan was made on besides the LSDB and the inventory, saved beside it
+ * (upgrade-plan-<stamp>-context.json.gz): the runner rechecks each wave on a fresh LSDB window
+ * with the same installs and layer-2 evidence (wave-recheck.ts). The fleet exports are re-read
+ * from their folder, so a newer survey's exports count.
+ */
+export interface PlanContext {
+  format: 1;
+  activeByNn: [number, number][];
+  stationParents: [number, number][];
+  nodeRadios: [number, string[]][];
+  /** null: planned without the layer-2 model (--no-link-model). */
+  linkModel: {
+    fleetExports: string;
+    uispDevices: LinkEvidence["uispDevices"];
+    nnByUispId: [string, { nn: number | null }][];
+    uispLinks: LinkEvidence["uispLinks"];
+  } | null;
+}
+
+/** The context file of a plan file (upgrade-plan-<stamp>.json). */
+export function contextFileFor(planPath: string): string {
+  return planPath.replace(/\.json$/, "-context.json.gz");
+}
+
+export function saveContext(file: string, context: PlanContext): void {
+  writeFileAtomic(file, gzipSync(JSON.stringify(context)));
+}
+
+export function loadContext(file: string): PlanContext {
+  const context = JSON.parse(gunzipSync(readFileSync(file)).toString()) as PlanContext;
+  if (context.format !== 1) throw new Error(`${file}: not a plan context this runner can read`);
+  return context;
+}
 
 const CSV_COLUMNS: [string, (d: PlannedDevice) => unknown][] = [
   ["phase", (d) => d.phase],
@@ -1342,23 +1494,8 @@ async function main(): Promise<void> {
     );
   }
   // Plan on what held up throughout; every other moment's topology is checked too.
-  const lsdb =
-    snapshots.length > 1
-      ? stableLsdb(snapshots.map((s) => s.lsdb))
-      : (snapshots[0] as LsdbSnapshot).lsdb;
-  const topology = buildTopology(lsdb);
-  // 10.70.x routers (POP edge routers, VPN servers, supernode VMs) count at their node.
-  const placed = attributeUnnumberedRouters(topology);
-  const moments: { lsdb: Lsdb; topology: OspfTopology }[] = [];
-  const seenTopologies = new Set([topologyFacts(lsdb).hash]);
-  for (const s of snapshots) {
-    const hash = topologyFacts(s.lsdb).hash;
-    if (seenTopologies.has(hash)) continue;
-    seenTopologies.add(hash);
-    const t = buildTopology(s.lsdb);
-    attributeUnnumberedRouters(t);
-    moments.push({ lsdb: s.lsdb, topology: t });
-  }
+  const win = windowTopologies(snapshots);
+  const { topology, placed, moments } = win;
   const summary = summarizeWindow(snapshots);
   console.log(
     `LSDB: ${topology.routers.size} routers${snapshots.length > 1 ? " up throughout" : ""} (${placed.length} without a 10.69 address placed at a node)${snapshots.length > 1 ? `; ${snapshots.length} snapshots, ${moments.length} other topologies; ${summary.changedLinks} links, ${summary.changedRouters} routers and ${summary.changedExits} exits came and went` : ""}`,
@@ -1367,7 +1504,7 @@ async function main(): Promise<void> {
   const activeByNn = new Map<number, number>();
   const stationParents = new Map<number, number>();
   const uispEvidence: {
-    devices: { id: string; name: string; status: string; apId: string | null }[];
+    devices: LinkEvidence["uispDevices"];
     links: { fromId: string; toId: string; wireless: boolean }[];
     nnByUispId: Map<string, { nn: number | null }>;
     note: string;
@@ -1420,7 +1557,12 @@ async function main(): Promise<void> {
           if (apNn !== undefined) stationParents.set(nn, apNn);
         }
         installsSource += `; ${stationParents.size} routerless nodes counted under their AP's node (UISP)`;
-        uispEvidence.devices = uisp;
+        uispEvidence.devices = uisp.map(({ id, name, status, apId }) => ({
+          id,
+          name,
+          status,
+          apId,
+        }));
         uispEvidence.nnByUispId = nnByUispId;
         try {
           uispEvidence.links = await getUispDataLinks(uispBaseUrl, uispToken, { verifyTls });
@@ -1441,23 +1583,20 @@ async function main(): Promise<void> {
 
   // ── Layer 2: adjacencies that run through a third node's equipment ─────
   let linkModel: UpgradePlan["linkModel"];
+  const exportsDir = path.resolve(args["fleet-exports"] ?? DEFAULT_FLEET_DATA);
   if (args["no-link-model"]) {
     linkModel = {
       note: "off (--no-link-model): every adjacency taken as a direct link",
       summary: null,
     };
   } else {
-    const exportsDir = path.resolve(args["fleet-exports"] ?? DEFAULT_FLEET_DATA);
     const fleet = loadFleetConfigs(exportsDir);
-    const evidence = {
+    const model = markLinkModel(win, {
       fleet,
       uispDevices: uispEvidence.devices,
       nnByUispId: uispEvidence.nnByUispId,
       uispLinks: uispEvidence.links,
-    };
-    const model = buildLinkModel({ topology, lsdb, ...evidence });
-    // The same evidence marked on every other moment's topology.
-    for (const m of moments) buildLinkModel({ topology: m.topology, lsdb: m.lsdb, ...evidence });
+    });
     const s = model.summary;
     const fleetNote = fleet
       ? `${fleet.devices.length} RouterOS exports (${model.routerByHost.size} of ${topology.routers.size} OSPF routers) from ${fleet.oldestStamp} to ${fleet.newestStamp} under ${exportsDir}`
@@ -1494,11 +1633,28 @@ async function main(): Promise<void> {
   core.warnings.unshift(...windowWarnings);
   const now = new Date();
   const outDir = path.resolve(args["output-dir"] ?? path.dirname(inventoryPath));
+  mkdirSync(outDir, { recursive: true });
   const base = path.join(outDir, `upgrade-plan-${formatStamp(now)}`);
   // The snapshots go next to the plan (not a plan file: the runner only looks for
   // upgrade-plan-*.json), so it can be made again with --lsdb.
   const saved = collected ? `${base}-lsdb` : null;
   if (saved) saveWindow(saved, snapshots);
+  // For the runner's recheck on a fresh LSDB window (wave-recheck.ts).
+  const contextFile = contextFileFor(`${base}.json`);
+  saveContext(contextFile, {
+    format: 1,
+    activeByNn: [...activeByNn],
+    stationParents: [...stationParents],
+    nodeRadios: [...nodeRadios],
+    linkModel: args["no-link-model"]
+      ? null
+      : {
+          fleetExports: exportsDir,
+          uispDevices: uispEvidence.devices,
+          nnByUispId: [...uispEvidence.nnByUispId],
+          uispLinks: uispEvidence.links,
+        },
+  });
   // Router ID → "NN 123", for the links in the report.
   const nnLabel = new Map<string, string>();
   for (const t of [topology, ...moments.map((m) => m.topology)]) {
@@ -1537,6 +1693,7 @@ async function main(): Promise<void> {
       saved,
     },
     installsSource,
+    context: path.basename(contextFile),
     linkModel,
     ...core,
   };
@@ -1571,7 +1728,9 @@ async function main(): Promise<void> {
     );
   }
   if (plan.warnings.length) console.log(`\n${plan.warnings.length} warnings (see the .md)`);
-  console.log(`\nWrote ${base}.md\nWrote ${base}.csv\nWrote ${base}.json`);
+  console.log(
+    `\nWrote ${base}.md\nWrote ${base}.csv\nWrote ${base}.json\nWrote ${contextFile} (for the runner's recheck)`,
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

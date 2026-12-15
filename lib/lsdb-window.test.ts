@@ -15,6 +15,7 @@ import {
   stableLsdb,
   summarizeWindow,
   topologyFacts,
+  watchLsdb,
 } from "./lsdb-window.ts";
 import type { Lsdb } from "./ospf.ts";
 
@@ -160,6 +161,88 @@ describe("collectLsdbWindow", () => {
     });
     expect(w.polls).toBe(1);
     expect(w.snapshots).toHaveLength(1);
+  });
+});
+
+describe("watchLsdb", () => {
+  /** A fake clock whose sleeps only end when the test moves it on a poll. */
+  const steppedClock = () => {
+    let t = 1_000_000;
+    const waiting: (() => void)[] = [];
+    return {
+      now: () => t,
+      sleep: (ms: number, signal?: AbortSignal) =>
+        new Promise<void>((resolve) => {
+          const done = () => {
+            t += ms;
+            resolve();
+          };
+          if (signal?.aborted) return resolve();
+          signal?.addEventListener("abort", () => resolve());
+          waiting.push(done);
+        }),
+      /** Ends the current sleep; resolves once the next poll has been made. */
+      step: async () => {
+        const settle = async () => {
+          for (let i = 0; i < 10; i++) await Promise.resolve();
+        };
+        await settle();
+        waiting.shift()?.();
+        await settle();
+      },
+    };
+  };
+
+  it("keeps a rolling window, with the state at its start", async () => {
+    const c = steppedClock();
+    // One poll a minute: backup up, down at minutes 1–2, then up again.
+    const served = [withBackup, withoutBackup, withoutBackup, withBackup, withBackup, withBackup];
+    let i = 0;
+    const watcher = watchLsdb({
+      intervalSec: 60,
+      keepMinutes: 10,
+      fetch: async () => {
+        if (i === 4) {
+          i += 1;
+          throw new Error("Unexpected end of JSON input");
+        }
+        return { lsdb: served[i++] ?? withBackup, source: "test" };
+      },
+      now: c.now,
+      sleep: c.sleep,
+    });
+    // The first poll is made straight away; each step ends a sleep, and the next poll is made.
+    for (let n = 0; n < 5; n++) await c.step();
+    // Polls at minutes 0..5 (4 failed); it's minute 5 now.
+    expect(watcher.lastOk()).toBe(1_000_000 + 5 * 60_000);
+    const all = watcher.window(60);
+    expect(all.from).toBe(1_000_000); // not before it started
+    expect(all.polls).toBe(6);
+    expect(all.failures).toEqual(["Unexpected end of JSON input"]);
+    expect(all.snapshots.map((s) => s.lsdb)).toEqual([withBackup, withoutBackup, withBackup]);
+    // The last 1.5 minutes: nothing changed in them, but the snapshot in effect is there.
+    const recent = watcher.window(1.5);
+    expect(recent.snapshots.map((s) => (s.at - 1_000_000) / 60_000)).toEqual([3]);
+    expect(recent.polls).toBe(2);
+    await watcher.stop();
+  });
+
+  it("forgets what's older than it keeps, but not the state then", async () => {
+    const c = steppedClock();
+    const served = [withoutBackup, withBackup];
+    let i = 0;
+    const watcher = watchLsdb({
+      intervalSec: 60,
+      keepMinutes: 2,
+      fetch: async () => ({ lsdb: served[i++] ?? withBackup, source: "test" }),
+      now: c.now,
+      sleep: c.sleep,
+    });
+    for (let n = 0; n < 6; n++) await c.step();
+    const w = watcher.window(60);
+    expect(w.snapshots.map((s) => s.lsdb)).toEqual([withBackup]);
+    expect(w.polls).toBe(3); // minutes 4, 5, 6
+    await watcher.stop();
   });
 });
 

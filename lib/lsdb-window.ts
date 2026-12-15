@@ -8,6 +8,8 @@
  * up throughout (stableLsdb), and on the worst of every moment it saw.
  *
  * - collectLsdbWindow: polls a source every few seconds for some minutes.
+ * - watchLsdb: keeps polling in the background, for the runner to recheck each wave on the
+ *   last few minutes (upgrade/wave-recheck.ts).
  * - checkWindow: refuses a window that can't be trusted (mostly failed polls, a source that
  *   never updated), and drops snapshots that are missing much of the mesh.
  * - stableLsdb: only the routers, two-way adjacencies and exits present in every snapshot.
@@ -243,6 +245,96 @@ export async function collectLsdbWindow(o: CollectWindowOptions): Promise<Collec
     await sleep(Math.min(o.intervalSec * 1000, left), o.signal);
   }
   return window;
+}
+
+// ── Watching in the background ─────────────────────────────────────────────
+
+export interface LsdbWatcher {
+  /**
+   * What it saw in the last `minutes` (or since it started, if that's less), for checkWindow:
+   * the snapshot in effect when that began included (a repeat isn't kept, so the state at the
+   * start can be an older snapshot).
+   */
+  window(minutes: number): CollectedWindow;
+  /** When it started (ms since the epoch). */
+  readonly since: number;
+  /** When the newest poll that worked was made (ms since the epoch); null before one has. */
+  lastOk(): number | null;
+  /** Stops polling (an LSDB fetch in progress is aborted). */
+  stop(): Promise<void>;
+}
+
+export interface WatchOptions {
+  intervalSec: number;
+  /** How far back to keep what it saw. */
+  keepMinutes: number;
+  fetch: (signal?: AbortSignal) => Promise<{ lsdb: Lsdb; source: string }>;
+  /** Injected for tests. */
+  now?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+/** Polls every `intervalSec` until stopped, keeping the last `keepMinutes` (see LsdbWatcher). */
+export function watchLsdb(o: WatchOptions): LsdbWatcher {
+  const now = o.now ?? Date.now;
+  const sleep = o.sleep ?? realSleep;
+  const stop = new AbortController();
+  const since = now();
+  const snapshots: LsdbSnapshot[] = [];
+  const polls: { at: number; updated?: number; error?: string }[] = [];
+  let lastKey = "";
+  let lastOk: number | null = null;
+  const prune = () => {
+    const cutoff = now() - o.keepMinutes * 60_000;
+    while (polls.length && (polls[0] as { at: number }).at < cutoff) polls.shift();
+    // Keep the newest snapshot from before the cutoff: it's the state when the window begins.
+    while (snapshots.length > 1 && (snapshots[1] as LsdbSnapshot).at <= cutoff) snapshots.shift();
+  };
+  const loop = (async () => {
+    while (!stop.signal.aborted) {
+      const at = now();
+      try {
+        const { lsdb, source } = await o.fetch(stop.signal);
+        if (stop.signal.aborted) break;
+        polls.push({ at, updated: lsdb.updated ?? Math.floor(at / 1000) });
+        lastOk = at;
+        const key = contentKey(lsdb);
+        if (key !== lastKey) snapshots.push({ at, source, lsdb });
+        lastKey = key;
+      } catch (error) {
+        if (stop.signal.aborted) break;
+        polls.push({
+          at,
+          error: String(error instanceof Error ? error.message : error).split("\n")[0] as string,
+        });
+      }
+      prune();
+      await sleep(o.intervalSec * 1000, stop.signal);
+    }
+  })();
+  return {
+    since,
+    lastOk: () => lastOk,
+    window(minutes) {
+      const to = now();
+      const from = Math.max(since, to - minutes * 60_000);
+      const inside = polls.filter((p) => p.at >= from);
+      let first = 0;
+      for (const [i, s] of snapshots.entries()) if (s.at <= from) first = i;
+      return {
+        snapshots: snapshots.slice(first),
+        polls: inside.length,
+        failures: inside.flatMap((p) => (p.error === undefined ? [] : [p.error])),
+        updated: inside.flatMap((p) => (p.updated === undefined ? [] : [p.updated])),
+        from,
+        to,
+      };
+    },
+    async stop() {
+      stop.abort();
+      await loop;
+    },
+  };
 }
 
 export interface WindowCheck {

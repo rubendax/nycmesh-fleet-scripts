@@ -1,7 +1,6 @@
 # NYC Mesh fleet scripts
 
-Tools for surveying NYC Mesh's MikroTik fleet and changing it safely over SSH: RouterOS upgrades, and a few
-fleet-wide config fixes.
+Tools for surveying NYC Mesh's RouterOS device fleet and changing it safely over SSH: RouterOS upgrades, and a few fleet-wide config fixes.
 
 - **Read-only by default.** Nothing on a device changes unless you pass an explicit flag.
 - **Fixed commands.** Each tool can send only a fixed list of commands, all in one file
@@ -83,7 +82,7 @@ Tools warn when the survey or plan they start from is more than 7 days old.
 
 | Source | Used by | Access |
 |---|---|---|
-| OSPF LSDB | survey, planner | The OSPF API (no login), then `OSPF_LSDB_ROUTERS` over SSH if set. The planner also takes a saved file (`--lsdb FILE`) |
+| OSPF LSDB | survey, planner, runner | The OSPF API (no login), then `OSPF_LSDB_ROUTERS` over SSH if set. The planner watches it for 15 minutes, or takes saved snapshots (`--lsdb`). The runner keeps watching it and rechecks each wave on the last 15 minutes |
 | The devices | everything | SSH |
 | MeshDB | survey (to skip supernodes and POPs), planner (active installs) | `MESHDB_API_TOKEN` |
 | UISP (optional) | planner (counts routerless nodes under their AP's node; stations and radio links for its layer-2 model) | `UISP_*` |

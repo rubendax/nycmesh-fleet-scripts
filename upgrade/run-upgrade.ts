@@ -18,6 +18,13 @@
  *    locally (and a binary backup with --binary-backup). Record a baseline:
  *    OSPF neighbours in Full, running (non-dynamic, non-wireless)
  *    interfaces, wireless registrations.
+ *    OSPF recheck (wave-recheck.ts): the run watches the OSPF LSDB from its start, and the
+ *    wave's ready devices are judged again on the last --lsdb-window minutes (default 15; a
+ *    --reboot run waits for a whole window before its first wave). A device the planner would
+ *    now leave out, a canary/automatic one that would now be attended, or one that no longer
+ *    fits the wave (overlapping outages, backups, installs) is held back: not rebooted, nothing
+ *    left downloaded. Done again right before the reboot. No fresh, trustworthy LSDB stops the
+ *    run. A plan without its context file needs --no-lsdb-recheck "why" to --reboot.
  *    Devices that fail preflight are left out of the wave, not rebooted. If
  *    more than --max-preflight-failed of the wave can't be reached (no SSH
  *    session, or a command timed out), the run stops: that's more likely the
@@ -135,6 +142,9 @@ import { criticalSigns, parseCompromiseInputs } from "../lib/compromise.ts";
 import { FLEET_DATA_DIR } from "../lib/data-dir.ts";
 import { formatStamp, writeFileAtomic } from "../lib/files.ts";
 import { warnIfStale } from "../lib/freshness.ts";
+import { loadInventory } from "../lib/inventory.ts";
+import { watchLsdb } from "../lib/lsdb-window.ts";
+import { fetchLiveLsdb } from "../lib/lsdb.ts";
 import { onCtrlC } from "../lib/routeros/cli.ts";
 import { HostKeyError } from "../lib/routeros/known-hosts.ts";
 import {
@@ -182,8 +192,20 @@ import {
   type PlannedDevice,
   type UpgradePlan,
   asksEvenWhenContinuous,
+  contextFileFor,
   installsLabel,
+  loadContext,
 } from "./wave-planner.ts";
+import {
+  DEFAULT_MAX_LSDB_AGE_SEC,
+  DEFAULT_RECHECK_INTERVAL_SEC,
+  DEFAULT_RECHECK_WINDOW_MIN,
+  type RecheckVerdict,
+  type WaveRecheckRecord,
+  type WaveRechecker,
+  contextProblem,
+  createWaveRechecker,
+} from "./wave-recheck.ts";
 
 const DEFAULT_FLEET_DATA = FLEET_DATA_DIR;
 const PRINT_TIMEOUT_SEC = 25;
@@ -421,6 +443,12 @@ export type DeviceState =
    * reboot: left alone, not rebooted. Not a failure (stage --cancel removes it).
    */
   | "update-pending"
+  /**
+   * Passed preflight, but rechecked on a fresh OSPF LSDB window the wave isn't safe for it any
+   * more (wave-recheck.ts): would now be attended, manual, or overlap another device's outage.
+   * Not rebooted, nothing left downloaded; not a failure. A new plan picks it up.
+   */
+  | "held"
   | "failed";
 
 export interface DeviceRun {
@@ -485,6 +513,8 @@ export interface DeviceRun {
   settledAfterSec?: number;
   /** Attended devices: the routers its reboot cuts off, before and after. */
   downstream?: DownstreamCheck;
+  /** The recheck on a fresh OSPF LSDB window (wave-recheck.ts), the last one made. */
+  recheck?: RecheckVerdict;
 }
 
 /**
@@ -1621,6 +1651,11 @@ export interface WaveOptions extends RunnerOptions {
   onProgress?: (result: RunResult) => void;
   /** What the run is doing now, in a line, for the status file. */
   onStatus?: (status: string) => void;
+  /**
+   * Rechecks each wave on a fresh OSPF LSDB window (wave-recheck.ts): after preflight, and
+   * right before the reboot. Absent: the plan is trusted as made (--no-lsdb-recheck).
+   */
+  recheck?: WaveRechecker;
 }
 
 export interface RunResult {
@@ -1629,6 +1664,8 @@ export interface RunResult {
   stopReason: string;
   /** Re-checks of soaked canaries this run made (proof.ts). */
   rechecks?: Recheck[];
+  /** Each wave rechecked on a fresh OSPF LSDB window (wave-recheck.ts). */
+  lsdbRechecks?: WaveRecheckRecord[];
 }
 
 export async function runWaves(
@@ -1637,8 +1674,9 @@ export async function runWaves(
   options: WaveOptions,
 ): Promise<RunResult> {
   const rechecks: Recheck[] = [];
-  const result = await runAllWaves(devices, login, options, rechecks);
-  return { ...result, rechecks };
+  const lsdbRechecks: WaveRecheckRecord[] = [];
+  const result = await runAllWaves(devices, login, options, rechecks, lsdbRechecks);
+  return { ...result, rechecks, ...(options.recheck ? { lsdbRechecks } : {}) };
 }
 
 const keysOf = (d: PlannedDevice) => proofKeys(d.boardName ?? "", d.architecture ?? "");
@@ -1653,6 +1691,7 @@ async function runAllWaves(
   login: SshLogin,
   options: WaveOptions,
   rechecks: Recheck[],
+  lsdbRechecks: WaveRecheckRecord[],
 ): Promise<RunResult> {
   const log = options.log ?? console.log;
   const now = options.now ?? (() => new Date());
@@ -1666,7 +1705,60 @@ async function runAllWaves(
   const ask = options.ask ?? askAtTerminal;
   const status = (text: string) => options.onStatus?.(text);
   const progress = () =>
-    options.onProgress?.({ devices: all, stoppedAt: null, stopReason: "", rechecks });
+    options.onProgress?.({
+      devices: all,
+      stoppedAt: null,
+      stopReason: "",
+      rechecks,
+      ...(options.recheck ? { lsdbRechecks } : {}),
+    });
+  /**
+   * The wave's ready devices, rechecked on a fresh LSDB window: held devices leave the wave.
+   * Returns why the run stops, or null. `asked`: a person already said go to these.
+   */
+  const recheckWave = (
+    wave: number,
+    ready: DeviceRun[],
+    stage: "after-preflight" | "before-reboot",
+    asked: boolean,
+  ): string | null => {
+    const rechecker = options.recheck;
+    if (!rechecker || ready.length === 0) return null;
+    const byHost = new Map(devices.map((d) => [d.host, d]));
+    const outcome = rechecker.check(
+      wave,
+      ready.map((run) => byHost.get(run.host) as PlannedDevice),
+      stage,
+    );
+    if ("stop" in outcome) return outcome.stop;
+    lsdbRechecks.push(outcome.record);
+    const held: string[] = [];
+    for (const run of ready) {
+      const verdict = outcome.verdicts.get(run.host);
+      if (!verdict) continue;
+      run.recheck = verdict;
+      const hold =
+        verdict.hold ??
+        (stage === "before-reboot" && verdict.ask && !asked
+          ? `${verdict.ask}; a person has to say go first`
+          : undefined);
+      if (hold) {
+        run.state = "held";
+        run.notes.push(`held back (${stage}): ${hold}`);
+        skipped.add(run.host);
+        held.push(`NN ${run.nn ?? "?"} ${run.host}: ${hold}`);
+        continue;
+      }
+      for (const note of verdict.notes) if (!run.notes.includes(note)) run.notes.push(note);
+      if (verdict.ask && stage === "after-preflight") run.notes.push(`asks first: ${verdict.ask}`);
+    }
+    const w = outcome.record.lsdb;
+    log(
+      `Wave ${wave}: rechecked on the OSPF LSDB (${w.snapshots} snapshots, ${w.from.slice(11, 16)}–${w.to.slice(11, 16)} UTC)${held.length ? `: holding back ${held.length}` : ": still fine"}${w.warnings.length ? ` (${w.warnings.join("; ")})` : ""}`,
+    );
+    for (const line of held) log(`  held             ${line}`);
+    return null;
+  };
   /** Waits until `ready()`, checking every 15 s; false if stopped (Ctrl-C, the stop file). */
   const waitFor = async (ready: () => boolean): Promise<boolean> => {
     while (!ready()) {
@@ -1805,6 +1897,23 @@ async function runAllWaves(
         }
       }
     }
+    if (options.recheck) {
+      const why = await options.recheck.ready({
+        wave,
+        shouldStop: options.shouldStop,
+        pause,
+        log,
+        status,
+      });
+      if (why) return { devices: all, stoppedAt: wave, stopReason: why };
+      if (options.reboot && !options.ignoreWindow && !inWindow(options.window, now())) {
+        return {
+          devices: all,
+          stoppedAt: wave,
+          stopReason: `the ${options.window} window closed while the OSPF LSDB was watched before wave ${wave}`,
+        };
+      }
+    }
     status(`wave ${wave} of ${waves.at(-1)}: ${members.length} devices`);
 
     log(`\nWave ${wave}: ${members.length} devices — preflight`);
@@ -1823,7 +1932,7 @@ async function runAllWaves(
       // Devices that answered but aren't ready are just left out; only unreachable ones say
       // something about the path to the rest of the wave.
       const unreachable = runs.filter((r) => r.state === "preflight-failed" && r.unreachable);
-      const ready = runs.filter((r) => r.state === "ready");
+      let ready = runs.filter((r) => r.state === "ready");
       if (unreachable.length > Math.max(options.maxPreflightFailed * members.length, 0)) {
         runs.forEach(record);
         const which = unreachable
@@ -1836,12 +1945,32 @@ async function runAllWaves(
         };
       }
 
+      // The wave on a fresh LSDB window: what's no longer safe is held back. In a dry run too.
+      const stopRecheck = recheckWave(wave, ready, "after-preflight", false);
+      if (stopRecheck) {
+        runs.forEach(record);
+        return { devices: all, stoppedAt: wave, stopReason: stopRecheck };
+      }
+      ready = ready.filter((r) => r.state === "ready");
+      const mustAsk = ready.some((r) => r.recheck?.ask);
+
       // Attended: which routers it cuts off answer now. They must answer again before the run
       // moves on. Taken in a dry run too, so the person sees it before the night.
       if (attended) {
         const byHost = new Map(members.map((d) => [d.host, d]));
         for (const run of ready) {
-          const planned = byHost.get(run.host) as PlannedDevice;
+          const plannedHere = byHost.get(run.host) as PlannedDevice;
+          // The NNs it cuts off on the fresh LSDB count too.
+          const newNns = run.recheck?.newNns ?? [];
+          const planned = newNns.length
+            ? {
+                ...plannedHere,
+                outageNnsWorstCase: [
+                  ...(plannedHere.outageNnsWorstCase ?? plannedHere.outageNns ?? []),
+                  ...newNns,
+                ],
+              }
+            : plannedHere;
           run.downstream = await downstreamBaseline(planned, options);
           const line = describeDownstream(run.downstream, options.planDevices);
           run.notes.push(line);
@@ -1868,7 +1997,9 @@ async function runAllWaves(
       }
 
       const asks =
-        options.confirmAll || (attended && (!continuous || members.some(asksEvenWhenContinuous)));
+        options.confirmAll ||
+        mustAsk ||
+        (attended && (!continuous || members.some(asksEvenWhenContinuous)));
       if (attended && !asks) {
         log(
           `Wave ${wave}: attended, going without asking (--attended-continuous, confirmed at the start)`,
@@ -1952,6 +2083,17 @@ async function runAllWaves(
           stoppedAt: wave,
           stopReason: `the ${options.window} window closed before wave ${wave} was rebooted`,
         };
+      }
+      // Prompts and downloads take minutes: once more on the newest LSDB, right before the reboot.
+      const stopLast = recheckWave(
+        wave,
+        ready.filter((run) => run.state === "ready"),
+        "before-reboot",
+        asks,
+      );
+      if (stopLast) {
+        runs.forEach(record);
+        return { devices: all, stoppedAt: wave, stopReason: stopLast };
       }
       const going = ready.filter((run) => run.state === "ready");
       if (going.length === 0) {
@@ -2184,7 +2326,19 @@ Options:
   --plan PLAN               which upgrade plan: a file, its data/<stamp> folder, or its stamp
                             (e.g. 20261202-045946). Default: the newest under data (with a warning
                             if it's over 7 days old)
-  --output-dir DIR          default data/upgrade-<stamp>-<dry-run|reboot>`;
+  --output-dir DIR          default data/upgrade-<stamp>-<dry-run|reboot>
+
+OSPF recheck (each wave is judged again on a fresh LSDB window, after preflight and right
+before the reboot; devices it's no longer safe for are held back, not rebooted):
+  --lsdb-window MIN         minutes of the OSPF LSDB to judge each wave on (default ${DEFAULT_RECHECK_WINDOW_MIN}). The
+                            LSDB is watched from the start of the run; a --reboot run waits for a
+                            whole window before its first wave
+  --lsdb-interval SEC       seconds between LSDB polls (default ${DEFAULT_RECHECK_INTERVAL_SEC})
+  --max-lsdb-age SEC        stop the run if the newest LSDB poll that worked is older than this
+                            when a wave is judged (default ${DEFAULT_MAX_LSDB_AGE_SEC})
+  --ospf-api-prefix URL     the OSPF API (default OSPF_API_PREFIX, else the public API)
+  --no-lsdb-recheck WHY     trust the plan as made (needed for plans older than the recheck);
+                            WHY is logged and saved in results.json`;
 
 async function main(): Promise<void> {
   const { values: args } = parseArgs({
@@ -2221,6 +2375,11 @@ async function main(): Promise<void> {
       "max-preflight-failed": { type: "string", default: "0.2" },
       workers: { type: "string", default: "16" },
       "output-dir": { type: "string" },
+      "lsdb-window": { type: "string", default: String(DEFAULT_RECHECK_WINDOW_MIN) },
+      "lsdb-interval": { type: "string", default: String(DEFAULT_RECHECK_INTERVAL_SEC) },
+      "max-lsdb-age": { type: "string", default: String(DEFAULT_MAX_LSDB_AGE_SEC) },
+      "ospf-api-prefix": { type: "string" },
+      "no-lsdb-recheck": { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     } as const,
   });
@@ -2353,11 +2512,67 @@ async function main(): Promise<void> {
   };
   inWindow(options.window, new Date()); // validate early
 
+  // ── The OSPF recheck (wave-recheck.ts) ──────────────────────────────────
+  const noRecheck = args["no-lsdb-recheck"];
+  if (noRecheck !== undefined && !noRecheck.trim()) {
+    throw new Error('--no-lsdb-recheck needs a reason: --no-lsdb-recheck "why"');
+  }
+  const recheckMinutes = float(args["lsdb-window"]);
+  const recheckInterval = Math.max(5, float(args["lsdb-interval"]));
+  const maxLsdbAge = float(args["max-lsdb-age"]);
+  if (recheckMinutes < 1) {
+    throw new Error(
+      '--lsdb-window must be at least 1 minute (to trust the plan as made: --no-lsdb-recheck "why")',
+    );
+  }
+  let recheckProblem: string | null = null;
+  let rechecker: WaveRechecker | undefined;
+  let watcher: ReturnType<typeof watchLsdb> | undefined;
+  if (noRecheck) {
+    console.warn(`WARNING: waves aren't rechecked on a fresh OSPF LSDB (${noRecheck})`);
+  } else {
+    const contextPath = contextFileFor(planPath);
+    recheckProblem = contextProblem(plan, contextPath);
+    if (!recheckProblem && !existsSync(plan.inventory)) {
+      recheckProblem = `the survey inventory the plan was made from is missing: ${plan.inventory}`;
+    }
+    if (recheckProblem) {
+      const why = `Can't recheck waves on a fresh OSPF LSDB: ${recheckProblem}`;
+      if (args.reboot) {
+        throw new Error(
+          `${why}\nRe-plan, or (knowing the plan may be stale) --no-lsdb-recheck "why"`,
+        );
+      }
+      console.warn(`WARNING (a --reboot run would refuse): ${why}`);
+    } else {
+      const prefix = args["ospf-api-prefix"];
+      watcher = watchLsdb({
+        intervalSec: recheckInterval,
+        keepMinutes: recheckMinutes + 5,
+        fetch: async (signal) => {
+          const live = await fetchLiveLsdb({ apiPrefix: prefix, signal });
+          return { lsdb: live.lsdb, source: live.source };
+        },
+      });
+      rechecker = createWaveRechecker({
+        plan,
+        context: loadContext(contextPath),
+        inventory: loadInventory(plan.inventory).devices,
+        watcher,
+        minutes: recheckMinutes,
+        maxAgeSec: maxLsdbAge,
+        saveDir: path.join(outDir, "lsdb"),
+        waitForWindow: args.reboot,
+      });
+    }
+  }
+
   const waves = new Set(devices.map((d) => d.wave)).size;
   console.log(describePlan(resolvedPlan));
   console.log(
     `${mode === "reboot" ? "REBOOTING" : "Dry run"}: ${devices.length} devices in ${waves} waves → v6 ${versions.v6.target}, v7 ${versions.v7.target}; output ${outDir}`,
   );
+  if (rechecker) console.log(rechecker.describe());
 
   // Ctrl-C: let the wave in progress finish (rebooted devices still need checking), start no more.
   const stopping = onCtrlC({
@@ -2374,6 +2589,9 @@ async function main(): Promise<void> {
           planPath,
           mode,
           ...(unproven ? { allowUnprovenRelease: unproven } : {}),
+          lsdbRecheck: rechecker
+            ? { minutes: recheckMinutes, intervalSec: recheckInterval, maxAgeSec: maxLsdbAge }
+            : { off: noRecheck ?? recheckProblem },
           result,
         },
         null,
@@ -2393,6 +2611,9 @@ async function main(): Promise<void> {
         `Plan: ${planPath}`,
         `Selection: ${process.argv.slice(2).join(" ")}`,
         'To call off the rest: pnpm stop:fleet-upgrade --reason "why"',
+        rechecker
+          ? `OSPF: each wave rechecked on the last ${recheckMinutes} min of the LSDB`
+          : `OSPF: waves NOT rechecked on a fresh LSDB (${noRecheck ?? recheckProblem})`,
         "",
         ...(unproven
           ? [`Proof per board class is off: ${unproven}`]
@@ -2415,13 +2636,16 @@ async function main(): Promise<void> {
         saveResults(progress);
       },
       onStatus: writeStatus,
+      recheck: rechecker,
     },
-  ).catch(
-    (error): RunResult => ({
-      ...(lastProgress ?? { devices: [], stoppedAt: null }),
-      stopReason: errorMessage(error),
-    }),
-  );
+  )
+    .catch(
+      (error): RunResult => ({
+        ...(lastProgress ?? { devices: [], stoppedAt: null }),
+        stopReason: errorMessage(error),
+      }),
+    )
+    .finally(() => watcher?.stop());
   saveResults(result);
   const stopNote = readStop(DEFAULT_FLEET_DATA);
   writeStatus(
@@ -2437,6 +2661,12 @@ async function main(): Promise<void> {
   if (skippedHere.length) {
     console.log(
       `\nSkipped at the prompt (still on their old version; the next run asks again): ${skippedHere.map((d) => `NN ${d.nn} ${d.host}`).join(", ")}`,
+    );
+  }
+  const heldHere = result.devices.filter((d) => d.state === "held");
+  if (heldHere.length) {
+    console.log(
+      `\nHeld back on the fresh OSPF LSDB (not rebooted; a new plan picks them up): ${heldHere.map((d) => `NN ${d.nn} ${d.host}`).join(", ")}`,
     );
   }
   const pendingHere = result.devices.filter((d) => d.state === "update-pending");
