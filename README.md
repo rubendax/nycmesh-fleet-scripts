@@ -8,11 +8,11 @@ fleet-wide config fixes.
   ([Device access](#device-access)).
 - **Host keys checked.** Credentials go only to devices whose host key the survey recorded
   ([SSH host keys](#ssh-host-keys)).
-- **Everything recorded.** Every run writes what it did to `data/`.
+- **Recorded changes.** Runs that change devices write what they did to `data/`.
 
 | Folder | What it does | Changes devices? |
 |---|---|---|
-| [`survey/`](survey/README.md) | Inventories every reachable MikroTik and records SSH host keys. Every other tool starts from this | No |
+| [`survey/`](survey/README.md) | Inventories every reachable MikroTik and records SSH host keys for other tools | No |
 | [`upgrade/`](upgrade/README.md) | Upgrades RouterOS in planned waves | Only with `--reboot` |
 | [`audit/`](audit/README.md) | Looks for signs of compromise | No |
 | [`fixes/`](fixes/README.md) | Fixes one config problem each | Only with `--apply` |
@@ -44,6 +44,7 @@ MESHDB_API_TOKEN=            # read-only; skip with --no-meshdb
 # OSPF_API_PREFIX=https://api.andrew.mesh.nycmesh.net/api/v1/ospf/
 # OSPF_LSDB_ROUTERS=10.69.X.Y               fallback: a router near you, never a supernode
 # FLEET_DATA_DIR=data/                      where results go
+# FLEET_OXIDIZED_BACKUPS=../oxidized-backups
 # FLEET_UPGRADE_VERSIONS=upgrade/versions.json
 # FLEET_UPGRADE_PLANNER=upgrade/planner.json
 # FLEET_KNOWN_HOSTS=data/known-hosts.json   per person; don't copy someone else's
@@ -68,6 +69,7 @@ pnpm survey:fleet
 | `pnpm check:setup` | Checks this machine's setup (`--offline` skips the LSDB check) |
 | `pnpm survey:fleet` | [Surveys the fleet](survey/README.md) |
 | `pnpm vuln-report data/<stamp>` | [Lists vulnerable devices](survey/README.md#vulnerability-report) |
+| `pnpm upgrade:report` | Compares local Oxidized backups with MikroTik's latest releases, without SSH or a survey |
 | `pnpm plan:fleet-upgrade` | [Plans the upgrade waves](upgrade/README.md) |
 | `pnpm upgrade:fleet` | [Runs the upgrade](upgrade/README.md) |
 | `pnpm check:fleet-upgrade` | [Checks devices after the upgrade](upgrade/README.md) |
@@ -79,12 +81,19 @@ pnpm survey:fleet
 
 Tools warn when the survey or plan they start from is more than 7 days old.
 
+For `pnpm upgrade:report`, set `FLEET_OXIDIZED_BACKUPS` and refresh that checkout before running.
+The report counts one record per top-level RouterOS backup, including duplicate devices. It
+targets long-term for v6. For v7 it uses the configured update channel or defaults to
+stable when the backup omits the setting, regardless of the installed release label.
+The report lists exceptions first and prints counts last. It doesn't change the upgrade plan.
+
 ## Where the data comes from
 
 | Source | Used by | Access |
 |---|---|---|
 | OSPF LSDB | survey, planner | The OSPF API (no login), then `OSPF_LSDB_ROUTERS` over SSH if set. The planner also takes a saved file (`--lsdb FILE`) |
-| The devices | everything | SSH |
+| The devices | survey, audit, planner, upgrade runner, stager, checks and fixes | SSH |
+| Oxidized checkout and MikroTik release feeds | `upgrade:report` | Local files and four HTTPS requests |
 | MeshDB | survey (to skip supernodes and POPs), planner (active installs) | `MESHDB_API_TOKEN` |
 | UISP (optional) | planner (counts routerless nodes under their AP's node; stations and radio links for its layer-2 model) | `UISP_*` |
 | RouterOS exports | planner (its layer-2 model: bridges, VLANs, APs) | Saved by `survey:fleet` under `data/` |
