@@ -9,6 +9,7 @@
   "packageManager": "pnpm@9.15.9",
   "scripts": {
     "survey:fleet": "node --experimental-strip-types --disable-warning=ExperimentalWarning survey/fleet-survey.ts",
+    "upgrade:report": "node --experimental-strip-types --disable-warning=ExperimentalWarning upgrade/report.ts",
     "plan:fleet-upgrade": "node --experimental-strip-types --disable-warning=ExperimentalWarning upgrade/wave-planner.ts",
     "audit:fleet": "node --experimental-strip-types --disable-warning=ExperimentalWarning audit/audit-devices.ts",
     "stage:fleet-upgrade": "node --experimental-strip-types --disable-warning=ExperimentalWarning upgrade/stage-packages.ts",
