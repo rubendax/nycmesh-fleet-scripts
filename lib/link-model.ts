@@ -611,6 +611,12 @@ export interface LinkModelInput {
   nnByUispId: Map<string, { nn: number | null }>;
   /** UISP's live data links: radio links between two devices. */
   uispLinks: { fromId: string; toId: string; wireless: boolean }[];
+  /**
+   * NN → the NN whose router its equipment belongs to (ospf.ts findSubnetHosts): a routerless
+   * node's radios are its host's backhauls. Applied after the device names, which would
+   * otherwise put "nycmesh-1932-gbelr-731" back at NN 1932.
+   */
+  siteNn?: Map<number, number>;
 }
 
 export interface LinkModel {
@@ -635,6 +641,7 @@ export function buildLinkModel({
   uispDevices,
   nnByUispId,
   uispLinks,
+  siteNn,
 }: LinkModelInput): LinkModel {
   const stubs = lsdbStubAddresses(lsdb);
 
@@ -661,6 +668,10 @@ export function buildLinkModel({
   for (const device of uispDevices) {
     const named = device.name ? nnFromDeviceName(device.name) : null;
     if (named !== null) nnOf.set(device.id, { nn: named });
+  }
+  for (const [id, { nn }] of nnOf) {
+    const host = nn === null ? undefined : siteNn?.get(nn);
+    if (host !== undefined) nnOf.set(id, { nn: host });
   }
 
   // Stations and their APs: UISP for Ubiquiti, SSIDs in the fleet exports for MikroTik.

@@ -4,6 +4,7 @@ import {
   type Attachment,
   type LinkEvidence,
   annotateLinkDependencies,
+  buildLinkModel,
   fleetAttachments,
   lsdbStubAddresses,
 } from "./link-model.ts";
@@ -253,5 +254,36 @@ describe("fleetAttachments", () => {
         apDevices: ["host:10.69.7.59"],
       },
     ]);
+  });
+});
+
+describe("buildLinkModel", () => {
+  // NN 9 has no router: its equipment is NN 4's (a building on NN 4's core's LAN). Its radio
+  // named nycmesh-9-… is a station on NN 3's AP: NN 4's own link to NN 3, so the A–B adjacency
+  // is direct, not one that may run through the hub (whose router has no export).
+  const uispDevices = [
+    { id: "ap3", name: "nycmesh-3-ap", status: "active", apId: null },
+    { id: "nano9", name: "nycmesh-9-nano-3", status: "active", apId: "ap3" },
+  ];
+  const build = (siteNn?: Map<number, number>) => {
+    const source = lsdb();
+    const topology = buildTopology(source);
+    buildLinkModel({
+      topology,
+      lsdb: source,
+      fleet: null,
+      uispDevices,
+      nnByUispId: new Map(),
+      uispLinks: [],
+      siteNn,
+    });
+    return topology.edges.get("10.69.0.3")?.find((edge) => edge.target === "10.69.0.4");
+  };
+
+  it("counts a hosted node's radios as its host's, over their names", () => {
+    expect(build()?.maybeVia).toEqual([2]);
+    const hosted = build(new Map([[9, 4]]));
+    expect(hosted?.via ?? []).toEqual([]);
+    expect(hosted?.maybeVia ?? []).toEqual([]);
   });
 });

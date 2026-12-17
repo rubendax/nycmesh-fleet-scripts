@@ -88,7 +88,6 @@ import {
   computeExitTree,
   findSubnetHosts,
   siteNnMap,
-  withSiteNns,
 } from "../lib/ospf.ts";
 import {
   emptyPlannerConfig,
@@ -1057,6 +1056,8 @@ export interface LinkEvidence {
   uispDevices: { id: string; name: string; status: string; apId: string | null }[];
   nnByUispId: Map<string, { nn: number | null }>;
   uispLinks: { fromId: string; toId: string; wireless: boolean }[];
+  /** Routerless nodes → the node whose router announces their subnet (their radios are its). */
+  siteNn?: Map<number, number>;
 }
 
 /** Marks the layer-2 model on the window's topologies; returns the primary's. */
@@ -1087,6 +1088,8 @@ export interface PlanContext {
     uispDevices: LinkEvidence["uispDevices"];
     nnByUispId: [string, { nn: number | null }][];
     uispLinks: LinkEvidence["uispLinks"];
+    /** Absent in plans made before routerless nodes were placed by subnet. */
+    siteNn?: [number, number][];
   } | null;
 }
 
@@ -1511,8 +1514,9 @@ async function main(): Promise<void> {
     devices: LinkEvidence["uispDevices"];
     links: { fromId: string; toId: string; wireless: boolean }[];
     nnByUispId: Map<string, { nn: number | null }>;
+    siteNn: Map<number, number>;
     note: string;
-  } = { devices: [], links: [], nnByUispId: new Map(), note: "no UISP" };
+  } = { devices: [], links: [], nnByUispId: new Map(), siteNn: new Map(), note: "no UISP" };
   let installsSource = "none (--no-meshdb): every node counts as 1 install";
   if (args["no-meshdb"]) {
     for (const router of topology.routers.values())
@@ -1573,8 +1577,9 @@ async function main(): Promise<void> {
           status,
           apId,
         }));
+        uispEvidence.nnByUispId = nnByUispId;
         // For the layer-2 model, a subnet-hosted node's radios are its host's.
-        uispEvidence.nnByUispId = withSiteNns(nnByUispId, siteNnMap(subnetHosts));
+        uispEvidence.siteNn = siteNnMap(subnetHosts);
         try {
           uispEvidence.links = await getUispDataLinks(uispBaseUrl, uispToken, { verifyTls });
           uispEvidence.note = `UISP: ${uisp.length} stations/APs, ${uispEvidence.links.length} data links`;
@@ -1607,6 +1612,7 @@ async function main(): Promise<void> {
       uispDevices: uispEvidence.devices,
       nnByUispId: uispEvidence.nnByUispId,
       uispLinks: uispEvidence.links,
+      siteNn: uispEvidence.siteNn,
     });
     const s = model.summary;
     const fleetNote = fleet
@@ -1664,6 +1670,7 @@ async function main(): Promise<void> {
           uispDevices: uispEvidence.devices,
           nnByUispId: [...uispEvidence.nnByUispId],
           uispLinks: uispEvidence.links,
+          siteNn: [...uispEvidence.siteNn],
         },
   });
   // Router ID → "NN 123", for the links in the report.

@@ -295,6 +295,7 @@ export function createWaveRechecker(setup: RecheckerSetup): WaveRechecker {
           uispDevices: context.linkModel.uispDevices,
           nnByUispId: new Map(context.linkModel.nnByUispId),
           uispLinks: context.linkModel.uispLinks,
+          siteNn: new Map(context.linkModel.siteNn ?? []),
         });
       }
       const { assessments, jointOutage } = assessDevices(
