@@ -2,15 +2,20 @@ import { describe, expect, it } from "vitest";
 
 import {
   type Lsdb,
+  announcedPrefixes,
   attachStationNodes,
+  attachSubnetNodes,
   attributeUnnumberedRouters,
   buildAddressIndex,
   buildTopology,
   computeExitTree,
   createOutageCheck,
+  findSubnetHosts,
   lsdbFromRouterOsLsas,
+  matchAnnouncedPrefix,
   routerIpToNetworkNumber,
   subtreeTotals,
+  withSiteNns,
 } from "./ospf.ts";
 
 describe("routerIpToNetworkNumber", () => {
@@ -151,6 +156,117 @@ describe("attachStationNodes", () => {
     expect(tree.parentNn.get(7)).toBe(5);
     expect(tree.childrenNn.get(5)).toContain(7);
     expect(tree.parentNn.get(3)).toBe(2);
+  });
+});
+
+describe("subnet hosts", () => {
+  // NN 5 routes a site LAN (stub, like a Juniper) and NN 6 a member LAN (external, like a
+  // MikroTik). A 192.168 LAN and a /16 aggregate say nothing about where a device is.
+  const withLans: Lsdb = structuredClone(lsdb);
+  const routers = withLans.areas["0.0.0.0"].routers;
+  routers["10.69.0.5"].links = {
+    ...routers["10.69.0.5"].links,
+    stubnet: [
+      { id: "10.70.188.0/24", metric: 1 },
+      { id: "10.70.184.0/22", metric: 1 },
+      { id: "10.69.0.5/32", metric: 0 },
+    ],
+  };
+  routers["10.69.0.6"].links = {
+    ...routers["10.69.0.6"].links,
+    external: [
+      { id: "10.96.0.64/26", metric: 20 },
+      { id: "192.168.1.0/24", metric: 20 },
+      { id: "10.69.0.0/16", metric: 20 },
+    ],
+  };
+  const device = (id: string, ipAddress: string | null, status = "active") => ({
+    id,
+    status,
+    ipAddress,
+  });
+  const nnByUispId = new Map<string, { nn: number | null }>([
+    ["olt", { nn: 8 }],
+    ["switch", { nn: 8 }],
+    ["lbe", { nn: 9 }],
+    ["lbe-default", { nn: 10 }],
+    ["split1", { nn: 11 }],
+    ["split2", { nn: 11 }],
+    ["own", { nn: 6 }],
+  ]);
+
+  it("lists 10/8 stubs and externals from /17 to /31, longest first", () => {
+    expect(announcedPrefixes(withLans).map((entry) => entry.prefix)).toEqual([
+      "10.96.0.64/26",
+      "10.70.188.0/24",
+      "10.70.184.0/22",
+    ]);
+  });
+
+  it("matches the longest prefix containing an address", () => {
+    const prefixes = announcedPrefixes(withLans);
+    expect(matchAnnouncedPrefix(prefixes, "10.70.186.7")?.prefix).toBe("10.70.184.0/22");
+    expect(matchAnnouncedPrefix(prefixes, "10.96.0.100")?.prefix).toBe("10.96.0.64/26");
+    expect(matchAnnouncedPrefix(prefixes, "10.96.0.10")).toBeNull();
+    expect(matchAnnouncedPrefix(prefixes, "not an ip")).toBeNull();
+  });
+
+  it("hosts routerless nodes on the node whose router announces their subnet", () => {
+    const topology = buildTopology(withLans);
+    const hosts = findSubnetHosts(
+      topology,
+      withLans,
+      [
+        device("olt", "10.70.188.2"),
+        device("switch", "10.70.188.80"),
+        device("lbe", "10.96.0.70"),
+        // A default-addressed LBE matches nothing.
+        device("lbe-default", "192.168.1.20"),
+        // Devices pointing at two different nodes: left to the station rule.
+        device("split1", "10.70.188.9"),
+        device("split2", "10.96.0.71"),
+        // NN 6 has its own router.
+        device("own", "10.96.0.72"),
+      ],
+      nnByUispId,
+    );
+    expect([...hosts.keys()].sort()).toEqual([8, 9]);
+    expect(hosts.get(8)).toMatchObject({ hostNn: 5, prefix: "10.70.188.0/24", devices: 2 });
+    expect(hosts.get(9)).toMatchObject({ hostNn: 6, prefix: "10.96.0.64/26", devices: 1 });
+
+    const tree = computeExitTree(topology);
+    const attached = attachSubnetNodes(tree, topology, hosts);
+    expect([...attached.keys()].sort()).toEqual([8, 9]);
+    expect(tree.parentNn.get(8)).toBe(5);
+    expect(tree.childrenNn.get(5)).toContain(8);
+    // The station rule then leaves them alone: NN 8's backhaul station on NN 6's AP.
+    const stations = attachStationNodes(
+      tree,
+      topology,
+      [
+        { id: "ap6", name: "nn6-ap", model: "LiteAP 120", status: "active", apId: null },
+        { id: "olt", name: "nn8-backhaul", model: "Wave Nano", status: "active", apId: "ap6" },
+      ],
+      new Map([...nnByUispId, ["ap6", { nn: 6 }]]),
+    );
+    expect(stations.size).toBe(0);
+    expect(tree.parentNn.get(8)).toBe(5);
+  });
+
+  it("ignores devices that aren't active", () => {
+    const hosts = findSubnetHosts(
+      buildTopology(withLans),
+      withLans,
+      [device("olt", "10.70.188.2", "disconnected")],
+      nnByUispId,
+    );
+    expect(hosts.size).toBe(0);
+  });
+
+  it("moves a hosted node's devices to the host for link matching", () => {
+    const moved = withSiteNns(nnByUispId, new Map([[8, 5]]));
+    expect(moved.get("olt")).toEqual({ nn: 5 });
+    expect(moved.get("lbe")).toEqual({ nn: 9 });
   });
 });
 

@@ -706,6 +706,184 @@ export function createDeviceOutageCheck(
 }
 
 /** The UISP device fields attachStationNodes reads (a subset of UispDevice). */
+/** A subnet a router announces: a stub network, or an external (MikroTik routers redistribute their LANs). */
+export interface AnnouncedPrefix {
+  prefix: string;
+  /** Network address as an unsigned 32-bit integer, and the prefix length. */
+  network: number;
+  bits: number;
+  routerIds: string[];
+}
+
+/** Shorter prefixes than this are aggregates (10.69.0.0/16), not one site's LAN. */
+const MIN_SITE_PREFIX_BITS = 17;
+
+function ipv4ToInt(ip: string): number | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const octet = Number(part);
+    if (octet > 255) return null;
+    value = value * 256 + octet;
+  }
+  return value;
+}
+
+/** Every site-sized 10/8 subnet routers announce (stubs and externals, /17 to /31), longest first. */
+export function announcedPrefixes(lsdb: Lsdb): AnnouncedPrefix[] {
+  const byPrefix = new Map<string, AnnouncedPrefix>();
+  for (const [routerId, router] of Object.entries(lsdb.areas["0.0.0.0"].routers)) {
+    const links = router.links ?? {};
+    for (const link of [...(links.stubnet ?? []), ...(links.external ?? [])]) {
+      const [address, bitsText] = String(link.id).split("/");
+      const bits = Number(bitsText);
+      const base = ipv4ToInt(address);
+      // Mesh space only: a 192.168 LAN behind some router says nothing about a default-addressed LBE.
+      if (base === null || !address.startsWith("10.")) continue;
+      if (!Number.isInteger(bits) || bits < MIN_SITE_PREFIX_BITS || bits > 31) continue;
+      const network = base - (base % 2 ** (32 - bits));
+      const prefix = `${address}/${bits}`;
+      const entry = byPrefix.get(prefix) ?? { prefix, network, bits, routerIds: [] };
+      if (!entry.routerIds.includes(routerId)) entry.routerIds.push(routerId);
+      byPrefix.set(prefix, entry);
+    }
+  }
+  return [...byPrefix.values()].sort((a, b) => b.bits - a.bits);
+}
+
+/** The longest announced prefix containing `ip`, if any. */
+export function matchAnnouncedPrefix(
+  prefixes: AnnouncedPrefix[],
+  ip: string,
+): AnnouncedPrefix | null {
+  const value = ipv4ToInt(ip);
+  if (value === null) return null;
+  return (
+    prefixes.find((entry) => value - (value % 2 ** (32 - entry.bits)) === entry.network) ?? null
+  );
+}
+
+/** Where a routerless node's equipment is routed: the node whose router announces its subnet. */
+export interface SubnetHost {
+  hostNn: number;
+  /** The prefix most of the node's devices are in, and the routers announcing it. */
+  prefix: string;
+  routerIds: string[];
+  /** Devices at the node that matched a prefix at hostNn. */
+  devices: number;
+}
+
+/**
+ * Find, for each node without an OSPF router, the node that routes its equipment: the
+ * one whose router announces the subnet its active UISP devices' management IPs are in.
+ * A site like Grand St (NN 1934's core routing the OLT and OOB networks that NN 1932,
+ * 1933 and 1936's equipment sits on) hangs together this way, where a station-to-AP
+ * association would be one of the host's own backhaul radios. Only unanimous answers:
+ * a node whose devices point at two different nodes is left to the station rule.
+ */
+export function findSubnetHosts(
+  topology: OspfTopology,
+  lsdb: Lsdb,
+  uispDevices: { id: string; status: string; ipAddress?: string | null }[],
+  nnByUispId: Map<string, { nn: number | null }>,
+): Map<number, SubnetHost> {
+  const ospfNns = new Set(
+    [...topology.routers.values()].flatMap((router) => (router.nn === null ? [] : [router.nn])),
+  );
+  const prefixes = announcedPrefixes(lsdb);
+  const votes = new Map<number, Map<number, Map<string, AnnouncedPrefix>>>();
+  const counts = new Map<number, Map<number, number>>();
+  for (const device of uispDevices) {
+    if (device.status !== "active" || !device.ipAddress) continue;
+    const nn = nnByUispId.get(device.id)?.nn ?? null;
+    if (nn === null || ospfNns.has(nn)) continue;
+    const match = matchAnnouncedPrefix(prefixes, device.ipAddress);
+    if (!match) continue;
+    const hostNns = new Set(
+      match.routerIds.flatMap((id) => {
+        const hostNn = topology.routers.get(id)?.nn ?? null;
+        return hostNn === null ? [] : [hostNn];
+      }),
+    );
+    if (hostNns.size !== 1) continue;
+    const [hostNn] = hostNns;
+    const byHost = votes.get(nn) ?? new Map<number, Map<string, AnnouncedPrefix>>();
+    const seen = byHost.get(hostNn) ?? new Map<string, AnnouncedPrefix>();
+    seen.set(match.prefix, match);
+    byHost.set(hostNn, seen);
+    votes.set(nn, byHost);
+    const countByHost = counts.get(nn) ?? new Map<number, number>();
+    countByHost.set(hostNn, (countByHost.get(hostNn) ?? 0) + 1);
+    counts.set(nn, countByHost);
+  }
+
+  const hosts = new Map<number, SubnetHost>();
+  for (const [nn, byHost] of votes) {
+    if (byHost.size !== 1) continue;
+    const [[hostNn, seen]] = [...byHost];
+    // The most specific prefix seen names it (ties: the first, longest-first order).
+    const [best] = [...seen.values()].sort((a, b) => b.bits - a.bits);
+    hosts.set(nn, {
+      hostNn,
+      prefix: best.prefix,
+      routerIds: best.routerIds,
+      devices: counts.get(nn)?.get(hostNn) ?? 0,
+    });
+  }
+  return hosts;
+}
+
+/**
+ * Hang each routerless node found by findSubnetHosts under its host node in the exit tree, in
+ * place, before attachStationNodes (which then skips them). Hosts that can't reach an exit
+ * are skipped. Returns the attached nodes.
+ */
+export function attachSubnetNodes(
+  tree: ExitTree,
+  topology: OspfTopology,
+  hosts: Map<number, SubnetHost>,
+): Map<number, SubnetHost> {
+  const reachableNns = new Set(
+    [...topology.routers.values()].flatMap((router) =>
+      router.nn !== null && tree.distance.has(router.routerId) ? [router.nn] : [],
+    ),
+  );
+  const attached = new Map<number, SubnetHost>();
+  for (const [nn, host] of hosts) {
+    if (tree.parentNn.has(nn) || !reachableNns.has(host.hostNn)) continue;
+    tree.parentNn.set(nn, host.hostNn);
+    const children = tree.childrenNn.get(host.hostNn) ?? [];
+    children.push(nn);
+    tree.childrenNn.set(host.hostNn, children);
+    attached.set(nn, host);
+  }
+  return attached;
+}
+
+/**
+ * NN → the NN its equipment belongs to for link matching: a subnet-attached node's radios
+ * are its host router's (NN 1932's GigaBeam to 731 carries NN 1934's adjacency to 731).
+ */
+export function siteNnMap(hosts: Map<number, SubnetHost>): Map<number, number> {
+  return new Map([...hosts].map(([nn, host]) => [nn, host.hostNn]));
+}
+
+/** nnByUispId with subnet-attached nodes' devices moved to their host node. */
+export function withSiteNns(
+  nnByUispId: Map<string, { nn: number | null }>,
+  siteNn: Map<number, number>,
+): Map<string, { nn: number | null }> {
+  if (siteNn.size === 0) return nnByUispId;
+  return new Map(
+    [...nnByUispId].map(([id, { nn }]) => [
+      id,
+      { nn: nn === null ? null : (siteNn.get(nn) ?? nn) },
+    ]),
+  );
+}
+
 export interface StationDevice {
   id: string;
   name: string;

@@ -82,9 +82,13 @@ import {
   type Lsdb,
   type OspfTopology,
   attachStationNodes,
+  attachSubnetNodes,
   attributeUnnumberedRouters,
   buildTopology,
   computeExitTree,
+  findSubnetHosts,
+  siteNnMap,
+  withSiteNns,
 } from "../lib/ospf.ts";
 import {
   emptyPlannerConfig,
@@ -1552,18 +1556,25 @@ async function main(): Promise<void> {
             nnByUispId.set(device.uisp_id, { nn: device.node?.network_number ?? null });
         }
         const tree = computeExitTree(topology);
-        for (const nn of attachStationNodes(tree, topology, uisp, nnByUispId).keys()) {
-          const apNn = tree.parentNn.get(nn);
-          if (apNn !== undefined) stationParents.set(nn, apNn);
+        // Routerless nodes: first under the node whose router announces the subnet their
+        // equipment is on (a multi-building site on its core's LANs, whose roof radios are the
+        // core's backhauls), then under their PTMP station's AP.
+        const subnetHosts = findSubnetHosts(topology, win.lsdb, uisp, nnByUispId);
+        const bySubnet = attachSubnetNodes(tree, topology, subnetHosts);
+        const byStation = attachStationNodes(tree, topology, uisp, nnByUispId);
+        for (const nn of [...bySubnet.keys(), ...byStation.keys()]) {
+          const parentNn = tree.parentNn.get(nn);
+          if (parentNn !== undefined) stationParents.set(nn, parentNn);
         }
-        installsSource += `; ${stationParents.size} routerless nodes counted under their AP's node (UISP)`;
+        installsSource += `; ${stationParents.size} routerless nodes counted under another node (UISP: ${bySubnet.size} by the subnet their equipment is on, ${byStation.size} by their PTMP station's AP)`;
         uispEvidence.devices = uisp.map(({ id, name, status, apId }) => ({
           id,
           name,
           status,
           apId,
         }));
-        uispEvidence.nnByUispId = nnByUispId;
+        // For the layer-2 model, a subnet-hosted node's radios are its host's.
+        uispEvidence.nnByUispId = withSiteNns(nnByUispId, siteNnMap(subnetHosts));
         try {
           uispEvidence.links = await getUispDataLinks(uispBaseUrl, uispToken, { verifyTls });
           uispEvidence.note = `UISP: ${uisp.length} stations/APs, ${uispEvidence.links.length} data links`;

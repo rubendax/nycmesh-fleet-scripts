@@ -85,7 +85,7 @@ Tools warn when the survey or plan they start from is more than 7 days old.
 | OSPF LSDB | survey, planner, runner | The OSPF API (no login), then `OSPF_LSDB_ROUTERS` over SSH if set. The planner watches it for 15 minutes, or takes saved snapshots (`--lsdb`). The runner keeps watching it and rechecks each wave on the last 15 minutes |
 | The devices | everything | SSH |
 | MeshDB | survey (to skip supernodes and POPs), planner (active installs) | `MESHDB_API_TOKEN` |
-| UISP (optional) | planner (counts routerless nodes under their AP's node; stations and radio links for its layer-2 model) | `UISP_*` |
+| UISP (optional) | planner (counts routerless nodes under the node whose router announces their equipment's subnet, else their PTMP station's AP; stations and radio links for its layer-2 model) | `UISP_*` |
 | RouterOS exports | planner (its layer-2 model: bridges, VLANs, APs) | Saved by `survey:fleet` under `data/` |
 | RouterOS releases | upgrade runner, stager | Each device downloads from MikroTik with RouterOS's own updater |
 
